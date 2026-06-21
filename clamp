@@ -78,6 +78,7 @@ JSON_OUTPUT=false
 HERE_MODE=false
 FIX_FROM=""
 FIX_TO=""
+PATH_ENCODING=posix
 
 log_info() {
     echo -e "${BLUE}[INFO]${NC} $1"
@@ -138,6 +139,7 @@ Options:
   --json              Output in JSON format (for --list)
   --from <path>       Original path (for --fix)
   --to <path>         New path (for --fix)
+  --encoding <mode>   History path encoding: posix (default) or windows
   -v, --verbose       Show detailed output
   -h, --help          Show this help message
   --version           Show version
@@ -175,29 +177,101 @@ What gets migrated:
 EOF
 }
 
+# Normalize native Windows and Git Bash paths to forward slashes and an
+# uppercase drive. UNC paths keep their two leading slashes.
+windows_path() {
+    local path="$1"
+    local drive tail
+    path="${path//\\//}"
+    if [[ "$path" =~ ^/([ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz])(/.*)?$ ]]; then
+        drive="${BASH_REMATCH[1]}"
+        tail="${BASH_REMATCH[2]:-/}"
+    elif [[ "$path" =~ ^([ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz]):(/.*)$ ]]; then
+        drive="${BASH_REMATCH[1]}"
+        tail="${BASH_REMATCH[2]}"
+    else
+        printf '%s\n' "$path"
+        return
+    fi
+    drive=$(printf '%s' "$drive" | LC_ALL=C tr 'a-z' 'A-Z')
+    printf '%s:%s\n' "$drive" "$tail"
+}
+
+# Serialize a filesystem path as the inside of a JSON string.
+to_history_form() {
+    local path="$1"
+    if [[ "$PATH_ENCODING" == windows ]]; then
+        path=$(windows_path "$path")
+        printf '%s\n' "$path" | sed -e 's|/|\\\\|g' -e 's/"/\\"/g'
+    else
+        json_escape_string "$path"
+    fi
+}
+
+# Decode one history path, or a stream of history paths, for filesystem use.
+from_history_form() {
+    local path
+    if [[ $# -gt 0 ]]; then
+        printf '%s\n' "$1" | from_history_form
+    elif [[ "$PATH_ENCODING" == windows ]]; then
+        json_unescape_stream | while IFS= read -r path; do
+            windows_path "$path"
+        done
+    else
+        json_unescape_stream
+    fi
+}
+
+# Keep the slash on a Windows drive root (dirname C:/folder returns C:).
+path_dirname() {
+    local parent
+    if [[ "$PATH_ENCODING" == windows && "$1" =~ ^[ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz]:/$ ]]; then
+        printf '%s\n' "$1"
+        return
+    fi
+    parent=$(dirname "$1")
+    if [[ "$PATH_ENCODING" == windows && "$parent" =~ ^[ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz]:$ ]]; then
+        parent="$parent/"
+    fi
+    printf '%s\n' "$parent"
+}
+
+get_absolute_path() {
+    local resolved
+    resolved=$(resolve_absolute_path "$1")
+    if [[ "$PATH_ENCODING" == windows ]]; then
+        windows_path "$resolved"
+    else
+        printf '%s\n' "$resolved"
+    fi
+}
+
 # Convert path to Claude's encoded format: /path/to/my_dir.v2 -> -path-to-my-dir-v2
 # Claude Code replaces every character that is not a letter or digit with "-",
 # not just "/" — so "_", ".", " " etc. all become "-" as well.
 encode_path() {
     local path="$1"
+    if [[ "$PATH_ENCODING" == windows ]]; then
+        path=$(windows_path "$path")
+    fi
     # Letters are spelled out: a range like A-Z is locale-dependent in bash 3.2
     echo "${path//[^ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789]/-}"
 }
 
-# Get absolute path (works on macOS and Linux)
+# Resolve the shell filesystem path (macOS, Linux and Git Bash).
 # Recursively resolves paths even when destination doesn't exist
-get_absolute_path() {
+resolve_absolute_path() {
     local path="$1"
     if [[ -d "$path" ]]; then
         (cd "$path" && pwd)
     elif [[ -f "$path" ]]; then
         local dir
-        dir=$(dirname "$path")
+        dir=$(path_dirname "$path")
         echo "$(cd "$dir" && pwd)/$(basename "$path")"
     else
         # Path doesn't exist yet, resolve via parent and normalize . / ..
         local parent base resolved_parent candidate
-        parent=$(dirname "$path")
+        parent=$(path_dirname "$path")
         base=$(basename "$path")
         if [[ "$parent" == "$path" ]]; then
             echo "$path"
@@ -206,18 +280,18 @@ get_absolute_path() {
         if [[ -d "$parent" ]]; then
             resolved_parent=$(cd "$parent" && pwd)
         else
-            resolved_parent=$(get_absolute_path "$parent")
+            resolved_parent=$(resolve_absolute_path "$parent")
         fi
         if [[ "$base" == "." ]]; then
             candidate="$resolved_parent"
         elif [[ "$base" == ".." ]]; then
-            if [[ "$resolved_parent" == "/" ]]; then
-                candidate="/"
+            if [[ "$resolved_parent" == */ ]]; then
+                candidate="$resolved_parent"
             else
-                candidate=$(dirname "$resolved_parent")
+                candidate=$(path_dirname "$resolved_parent")
             fi
-        elif [[ "$resolved_parent" == "/" ]]; then
-            candidate="/$base"
+        elif [[ "$resolved_parent" == */ ]]; then
+            candidate="$resolved_parent$base"
         else
             candidate="$resolved_parent/$base"
         fi
@@ -232,7 +306,8 @@ get_absolute_path() {
 # Validate that a path is absolute (starts with /)
 is_absolute_path() {
     local path="$1"
-    [[ "$path" == /* ]]
+    [[ "$path" == /* ]] ||
+        [[ "$PATH_ENCODING" == windows && "$path" =~ ^[ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz]:[/\\] ]]
 }
 
 # Serialize a string as the inside of a JSON string literal. Claude Code
@@ -305,8 +380,8 @@ update_history_paths() {
     local old_path="$1"
     local new_path="$2"
     local old_pattern new_replacement
-    old_pattern=$(escape_sed_pattern "$(json_escape_string "$old_path")")
-    new_replacement=$(escape_sed_replacement "$(json_escape_string "$new_path")")
+    old_pattern=$(escape_sed_pattern "$(to_history_form "$old_path")")
+    new_replacement=$(escape_sed_replacement "$(to_history_form "$new_path")")
     log_verbose "Escaped source for sed: $old_pattern"
     log_verbose "Escaped destination for sed: $new_replacement"
     sed_in_place "$HISTORY_FILE" \
@@ -401,7 +476,7 @@ path_is_or_under() {
             if [[ -e "$cur" && "$cur" -ef "$root" ]]; then
                 return 0
             fi
-            parent=$(dirname "$cur")
+            parent=$(path_dirname "$cur")
             if [[ "$parent" == "$cur" ]]; then
                 break
             fi
@@ -866,7 +941,6 @@ cleanup() {
     fi
 }
 
-trap cleanup EXIT
 
 # Parse arguments
 parse_args() {
@@ -912,6 +986,16 @@ parse_args() {
                 fi
                 FIX_TO="$1"
                 shift
+                ;;
+            --encoding)
+                case "${2:-}" in
+                    posix|windows) PATH_ENCODING="$2" ;;
+                    *)
+                        log_error "--encoding requires 'posix' or 'windows'"
+                        exit 1
+                        ;;
+                esac
+                shift 2
                 ;;
             -v|--verbose)
                 VERBOSE=true
@@ -1134,11 +1218,11 @@ validate_source_project() {
     # the sed replacement will silently match nothing. Fix by looking up the
     # canonical path string from history.jsonl via case-insensitive match.
     local source_json
-    source_json=$(json_escape_string "$SOURCE_ABS")
+    source_json=$(to_history_form "$SOURCE_ABS")
     if [[ -f "$HISTORY_FILE" ]] && ! grep -qF -- "\"project\":\"$source_json\"" "$HISTORY_FILE"; then
         local ci_match
         ci_match=$(grep -iF -- "\"project\":\"$source_json\"" "$HISTORY_FILE" | head -1 | \
-            json_field_values project | head -1 | json_unescape_stream) || true
+            json_field_values project | head -1 | from_history_form) || true
         if [[ -n "$ci_match" ]]; then
             log_warn "Path case mismatch detected (case-insensitive filesystem)"
             log_verbose "  Shell resolved: $SOURCE_ABS"
@@ -1175,7 +1259,7 @@ validate_move() {
     # execute_move, after the history plan is validated and confirmed, so a
     # refused migration leaves nothing behind.
     local raw_parent dest_parent
-    raw_parent=$(dirname "$DESTINATION")
+    raw_parent=$(path_dirname "$DESTINATION")
     if [[ ! -d "$raw_parent" && "$PARENTS" != true ]]; then
         log_error "Destination parent directory does not exist: $raw_parent"
         echo "Create it first with: mkdir -p \"$raw_parent\""
@@ -1192,7 +1276,7 @@ validate_move() {
         exit 1
     fi
 
-    dest_parent=$(dirname "$DEST_ABS")
+    dest_parent=$(path_dirname "$DEST_ABS")
     if [[ ! -d "$dest_parent" ]]; then
         NEED_CREATE_PARENTS=true
         if [[ "$DRY_RUN" == true ]]; then
@@ -1261,13 +1345,13 @@ validate_pack() {
 
     # Resolve archive path
     local archive_parent
-    archive_parent=$(dirname "$ARCHIVE_PATH")
+    archive_parent=$(path_dirname "$ARCHIVE_PATH")
     if [[ ! -d "$archive_parent" ]]; then
         log_error "Archive parent directory does not exist: $archive_parent"
         echo "Create it first with: mkdir -p \"$archive_parent\""
         exit 1
     fi
-    ARCHIVE_PATH=$(get_absolute_path "$ARCHIVE_PATH")
+    ARCHIVE_PATH=$(resolve_absolute_path "$ARCHIVE_PATH")
     log_verbose "Archive path: $ARCHIVE_PATH"
 
     # Check archive doesn't already exist (unless force)
@@ -1285,6 +1369,14 @@ validate_pack() {
     fi
 }
 
+# GNU tar treats drive-letter archive paths as remote otherwise.
+archive_tar() {
+    case "$(uname -s)" in
+        MINGW*|MSYS*|CYGWIN*) tar --force-local "$@" ;;
+        *) tar "$@" ;;
+    esac
+}
+
 # Validate inputs for unpack operation
 validate_unpack() {
     # Validate archive exists and is readable
@@ -1294,14 +1386,14 @@ validate_unpack() {
     fi
 
     # Validate archive is a valid claudepack (tar.gz with manifest)
-    if ! tar -tzf "$ARCHIVE_PATH" manifest.json &>/dev/null; then
+    if ! archive_tar -tzf "$ARCHIVE_PATH" manifest.json &>/dev/null; then
         log_error "Invalid archive: missing manifest.json or not a valid .claudepack file"
         exit 1
     fi
 
     # Resolve destination path
     local dest_parent
-    dest_parent=$(dirname "$DESTINATION")
+    dest_parent=$(path_dirname "$DESTINATION")
     if [[ ! -d "$dest_parent" ]]; then
         if [[ "$PARENTS" == true ]]; then
             if [[ "$DRY_RUN" == false ]]; then
@@ -1417,7 +1509,7 @@ show_preview_move() {
     echo "  From: $SOURCE_ABS"
     echo "  To:   $DEST_ABS"
     if [[ "$NEED_CREATE_PARENTS" == true ]]; then
-        echo "  Parent directories will be created: $(dirname "$DEST_ABS")"
+        echo "  Parent directories will be created: $(path_dirname "$DEST_ABS")"
     fi
     echo ""
 
@@ -1579,7 +1671,7 @@ show_preview_unpack() {
 
     # Extract and show manifest info
     TEMP_DIR=$(mktemp -d)
-    tar -xzf "$ARCHIVE_PATH" -C "$TEMP_DIR" manifest.json 2>/dev/null || true
+    archive_tar -xzf "$ARCHIVE_PATH" -C "$TEMP_DIR" manifest.json 2>/dev/null || true
 
     local original_path=""
     local pack_date=""
@@ -1693,8 +1785,8 @@ execute_move() {
     # Create missing parents (--parents) only now: the history plan was
     # validated and the migration confirmed
     if [[ "$NEED_CREATE_PARENTS" == true ]]; then
-        mkdir -p "$(dirname "$DEST_ABS")"
-        log_verbose "Created parent directories: $(dirname "$DEST_ABS")"
+        mkdir -p "$(path_dirname "$DEST_ABS")"
+        log_verbose "Created parent directories: $(path_dirname "$DEST_ABS")"
     fi
 
     # Step 2: Move project folder (journaled, so rollback moves it back last)
@@ -1743,7 +1835,7 @@ execute_remove() {
     if [[ -f "$HISTORY_FILE" ]]; then
         log_info "Removing entries from history index..."
         # Create temp file without matching lines
-        grep -v -F -- "\"project\":\"$(json_escape_string "$SOURCE_ABS")\"" "$HISTORY_FILE" > "$HISTORY_FILE.tmp" || true
+        grep -v -F -- "\"project\":\"$(to_history_form "$SOURCE_ABS")\"" "$HISTORY_FILE" > "$HISTORY_FILE.tmp" || true
         mv "$HISTORY_FILE.tmp" "$HISTORY_FILE"
         HISTORY_MODIFIED=true
         log_success "Removed history index entries"
@@ -1795,7 +1887,7 @@ execute_pack() {
     # Step 3: Extract history entries
     log_info "Extracting history entries..."
     if [[ -f "$HISTORY_FILE" ]]; then
-        grep -F -- "\"project\":\"$(json_escape_string "$SOURCE_ABS")\"" "$HISTORY_FILE" > "$TEMP_DIR/history-entries.jsonl" || true
+        grep -F -- "\"project\":\"$(to_history_form "$SOURCE_ABS")\"" "$HISTORY_FILE" > "$TEMP_DIR/history-entries.jsonl" || true
     else
         touch "$TEMP_DIR/history-entries.jsonl"
     fi
@@ -1813,7 +1905,7 @@ execute_pack() {
   "pack_date": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
   "original_path": "$(json_escape_string "$SOURCE_ABS")",
   "encoded_path": "$OLD_ENCODED",
-  "project_name": "$project_name"
+  "project_name": "$(json_escape_string "$project_name")"
 }
 EOF
     log_success "Created manifest"
@@ -1824,7 +1916,7 @@ EOF
     if [[ -e "$ARCHIVE_PATH" && "$FORCE" == true ]]; then
         rm -f "$ARCHIVE_PATH"
     fi
-    tar -czf "$ARCHIVE_PATH" -C "$TEMP_DIR" manifest.json project sessions history-entries.jsonl
+    archive_tar -czf "$ARCHIVE_PATH" -C "$TEMP_DIR" manifest.json project sessions history-entries.jsonl
     log_success "Created archive"
 
     # Clean up temp directory
@@ -1855,7 +1947,7 @@ execute_unpack() {
 
     # Step 1: Extract archive
     log_info "Extracting archive..."
-    tar -xzf "$ARCHIVE_PATH" -C "$TEMP_DIR"
+    archive_tar -xzf "$ARCHIVE_PATH" -C "$TEMP_DIR"
     log_success "Extracted archive"
 
     # Step 2: Read manifest for original path
@@ -1988,7 +2080,7 @@ count_history_entries() {
     local path="$1"
     local mode="${2:-exact}"
     local needle
-    needle="\"project\":\"$(json_escape_string "$path")"
+    needle="\"project\":\"$(to_history_form "$path")"
     if [[ "$mode" == nested ]]; then
         needle="$needle/"
     else
@@ -2004,7 +2096,7 @@ count_history_entries() {
 # Extract unique project paths from history.jsonl
 _extract_history_projects() {
     if [[ -f "$HISTORY_FILE" ]]; then
-        json_field_values project < "$HISTORY_FILE" | json_unescape_stream | sort -u
+        json_field_values project < "$HISTORY_FILE" | from_history_form | sort -u
     fi
 }
 
@@ -2069,7 +2161,8 @@ execute_list() {
         local first=true
         while IFS= read -r proj_path; do
             [[ -z "$proj_path" ]] && continue
-            local encoded="$(encode_path "$proj_path")"
+            local encoded
+            encoded=$(encode_path "$proj_path")
             local sessions
             sessions=$(count_sessions "$encoded")
             local size="0"
@@ -2113,7 +2206,8 @@ execute_list() {
 
         while IFS= read -r proj_path; do
             [[ -z "$proj_path" ]] && continue
-            local encoded="$(encode_path "$proj_path")"
+            local encoded
+            encoded=$(encode_path "$proj_path")
             local sessions
             sessions=$(count_sessions "$encoded")
             local status_icon status_label
@@ -2240,7 +2334,8 @@ execute_verify() {
         if [[ -n "$unique_hist" ]]; then
             while IFS= read -r proj_path; do
                 [[ -z "$proj_path" ]] && continue
-                local encoded="$(encode_path "$proj_path")"
+                local encoded
+                encoded=$(encode_path "$proj_path")
                 if [[ -d "$proj_path" && ! -d "$PROJECTS_DIR/$encoded" ]]; then
                     if [[ $missing_sessions -eq 0 ]]; then
                         echo -e "  ${YELLOW}Projects with history entries but no session folder:${NC}"
@@ -2358,7 +2453,8 @@ execute_prune() {
 
 # Execute info operation
 execute_info() {
-    local encoded="$(encode_path "$SOURCE_ABS")"
+    local encoded
+    encoded=$(encode_path "$SOURCE_ABS")
 
     echo ""
     echo "Claude Code Project Info"
@@ -2451,8 +2547,10 @@ execute_fix() {
 execute_fix_explicit() {
     local old_path="$1"
     local new_path="$2"
-    local old_encoded="$(encode_path "$old_path")"
-    local new_encoded="$(encode_path "$new_path")"
+    local old_encoded
+    old_encoded=$(encode_path "$old_path")
+    local new_encoded
+    new_encoded=$(encode_path "$new_path")
 
     log_info "Fixing: $old_path → $new_path"
     echo ""
@@ -2713,9 +2811,9 @@ execute_fix_auto() {
 
         # Search for directories with same name in common parent locations
         local bp_parent
-        bp_parent=$(dirname "$bp")
+        bp_parent=$(path_dirname "$bp")
         local bp_grandparent
-        bp_grandparent=$(dirname "$bp_parent")
+        bp_grandparent=$(path_dirname "$bp_parent")
 
         # Look in parent directory and grandparent directory
         for search_dir in "$bp_parent" "$bp_grandparent" "$HOME" "$HOME/Documents" "$HOME/Projects" "$HOME/projects" "$HOME/code" "$HOME/dev" "$HOME/workspace"; do
@@ -2723,7 +2821,7 @@ execute_fix_auto() {
                 while IFS= read -r match; do
                     [[ -d "$match" ]] || continue
                     local match_abs
-                    match_abs=$(cd "$match" && pwd)
+                    match_abs=$(get_absolute_path "$match")
                     # Don't match the broken path itself, deduplicate
                     if [[ "$match_abs" != "$bp" ]] && ! _list_has "$match_seen" "$match_abs"; then
                         matches="${matches}${matches:+$'\n'}${match_abs}"
@@ -2836,10 +2934,23 @@ main() {
         exit 0
     fi
     parse_args "$@"
+    if [[ "$PATH_ENCODING" == windows ]]; then
+        CLAUDE_DIR=$(get_absolute_path "$(windows_path "$CLAUDE_DIR")")
+        PROJECTS_DIR="$CLAUDE_DIR/projects"
+        HISTORY_FILE="$CLAUDE_DIR/history.jsonl"
+        SOURCE=$(windows_path "${SOURCE:-}")
+        DESTINATION=$(windows_path "${DESTINATION:-}")
+        FIX_FROM=$(windows_path "$FIX_FROM")
+        FIX_TO=$(windows_path "$FIX_TO")
+        ARCHIVE_PATH=$(windows_path "$ARCHIVE_PATH")
+    fi
     validate
     show_preview
     confirm
     execute
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    trap cleanup EXIT
+    main "$@"
+fi

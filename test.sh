@@ -18,8 +18,12 @@ NC='\033[0m'
 
 # Mirror Claude Code's history-folder encoding: every non-alphanumeric char -> "-"
 encode_path() {
-    local path="$1"
-    echo "${path//[^A-Za-z0-9]/-}"
+    if [[ "$PATH_ENCODING" == windows ]]; then
+        clamp_helper encode_path "$1"
+    else
+        local path="$1"
+        echo "${path//[^ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789]/-}"
+    fi
 }
 
 # Test directory setup
@@ -27,6 +31,21 @@ TEST_DIR=""
 MOCK_CLAUDE_DIR=""
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT="$SCRIPT_DIR/clamp"
+ORIGINAL_HOME="$HOME"
+
+# Keep clamp's globals and EXIT trap out of the test runner.
+clamp_helper() (
+    local encoding="$PATH_ENCODING"
+    unset -f to_history_form from_history_form get_absolute_path is_absolute_path encode_path
+    source "$SCRIPT"
+    PATH_ENCODING="$encoding"
+    "$@"
+)
+
+to_history_form() { clamp_helper to_history_form "$@"; }
+from_history_form() { clamp_helper from_history_form "$@"; }
+get_absolute_path() { clamp_helper get_absolute_path "$@"; }
+is_absolute_path() { clamp_helper is_absolute_path "$@"; }
 
 # Test counters
 TESTS_PASSED=0
@@ -39,21 +58,22 @@ log_test() {
 
 log_pass() {
     echo -e "${GREEN}[PASS]${NC} $1"
-    ((TESTS_PASSED++))
+    ((TESTS_PASSED++)) || true
 }
 
 log_fail() {
     echo -e "${RED}[FAIL]${NC} $1"
-    ((TESTS_FAILED++))
+    ((TESTS_FAILED++)) || true
 }
 
 log_skip() {
     echo -e "${YELLOW}[SKIP]${NC} $1"
-    ((TESTS_SKIPPED++))
+    ((TESTS_SKIPPED++)) || true
 }
 
 # Setup test environment
 setup_test_env() {
+    PATH_ENCODING=posix
     TEST_DIR=$(mktemp -d)
     MOCK_CLAUDE_DIR="$TEST_DIR/.claude"
     mkdir -p "$MOCK_CLAUDE_DIR/projects"
@@ -86,7 +106,8 @@ create_mock_project() {
     # Create encoded history folder
     local abs_path
     abs_path=$(cd "$project_path" && pwd)
-    local encoded="$(encode_path "$abs_path")"
+    local encoded
+    encoded=$(encode_path "$abs_path")
 
     mkdir -p "$MOCK_CLAUDE_DIR/projects/$encoded"
     echo '{"type":"session","data":"test"}' > "$MOCK_CLAUDE_DIR/projects/$encoded/session1.jsonl"
@@ -104,6 +125,20 @@ create_mock_history_folder() {
     mkdir -p "$MOCK_CLAUDE_DIR/projects/$encoded"
     echo "{\"type\":\"session\",\"cwd\":\"$cwd\",\"data\":\"test\"}" > "$MOCK_CLAUDE_DIR/projects/$encoded/session1.jsonl"
     echo "{\"project\":\"$cwd\",\"session\":\"session1\"}" >> "$MOCK_CLAUDE_DIR/history.jsonl"
+}
+
+create_mock_windows_project() {
+    local project_path="$1"
+    mkdir -p "$project_path/.claude"
+    echo "# Test Project" > "$project_path/README.md"
+    echo "test content" > "$project_path/.claude/settings.json"
+
+    local PATH_ENCODING=windows
+    local win_abs win_encoded win_hist
+    win_abs=$(get_absolute_path "$project_path") || return 1
+    win_encoded=$(encode_path "$win_abs") || return 1
+    win_hist=$(to_history_form "$win_abs") || return 1
+    create_mock_history_folder "$win_encoded" "$win_hist"
 }
 
 # Assert file exists
@@ -161,6 +196,18 @@ assert_not_contains() {
     local pattern="$2"
     local msg="${3:-File should not contain: $pattern}"
     if ! grep -qF -- "$pattern" "$file" 2>/dev/null; then
+        return 0
+    else
+        echo "  Assertion failed: $msg"
+        return 1
+    fi
+}
+
+assert_eq() {
+    local actual="$1"
+    local expected="$2"
+    local msg="${3:-Expected [$expected] but got [$actual]}"
+    if [[ "$actual" == "$expected" ]]; then
         return 0
     else
         echo "  Assertion failed: $msg"
@@ -2297,6 +2344,357 @@ test_fix_same_encoding_refuses_file_at_root() {
         "$SCRIPT" --fix --from "$TEST_DIR/work/my_app" --to "$TEST_DIR/work/my-app" -f
 }
 
+# WINDOWS PATH HANDLING - HELPER TESTS
+# ============================================================================
+
+test_encode_path_posix_basic() {
+    PATH_ENCODING="posix"
+    assert_eq "$(encode_path /home/me/foo)" "-home-me-foo"
+}
+
+test_encode_path_windows_git_bash_form() {
+    PATH_ENCODING="windows"
+    assert_eq "$(encode_path /d/projects/foo)" "D--projects-foo"
+}
+
+test_encode_path_windows_forward_slash() {
+    PATH_ENCODING="windows"
+    assert_eq "$(encode_path D:/projects/foo)" "D--projects-foo"
+}
+
+test_encode_path_windows_backslash() {
+    PATH_ENCODING="windows"
+    assert_eq "$(encode_path 'D:\projects\foo')" "D--projects-foo"
+}
+
+test_encode_path_windows_lowercase_drive() {
+    PATH_ENCODING="windows"
+    assert_eq "$(encode_path /c/users/me)" "C--users-me"
+}
+
+test_encode_path_windows_deep_multi_segment() {
+    PATH_ENCODING="windows"
+    assert_eq "$(encode_path /d/dev/example/some-deep-project)" \
+        "D--dev-example-some-deep-project"
+}
+
+test_encode_path_hyphen_collision_documented() {
+    # Lossy encoding: different paths can produce the same encoded form.
+    PATH_ENCODING="windows"
+    local a b
+    a=$(encode_path 'D:/my-cool-project')
+    b=$(encode_path 'D:/my/cool/project')
+    assert_eq "$a" "$b" "Both paths should encode identically (documented collision)"
+}
+
+test_to_history_form_posix_identity() {
+    PATH_ENCODING="posix"
+    assert_eq "$(to_history_form /home/me/foo)" "/home/me/foo"
+}
+
+test_to_history_form_windows() {
+    PATH_ENCODING="windows"
+    assert_eq "$(to_history_form 'D:/projects/foo')" 'D:\\projects\\foo'
+}
+
+test_to_history_form_windows_byte_exact() {
+    # Verify byte-for-byte that to_history_form produces 2 backslash bytes per separator.
+    PATH_ENCODING="windows"
+    local got_hex
+    got_hex=$(printf '%s' "$(to_history_form 'D:/projects/foo')" | LC_ALL=C od -An -tx1 | tr -d ' \n')
+    # Expected: D:\\projects\\foo as raw bytes — 5c5c per separator
+    assert_eq "$got_hex" "443a5c5c70726f6a656374735c5c666f6f"
+}
+
+test_from_history_form_posix_identity() {
+    PATH_ENCODING="posix"
+    assert_eq "$(from_history_form /home/me/foo)" "/home/me/foo"
+}
+
+test_from_history_form_windows() {
+    PATH_ENCODING="windows"
+    assert_eq "$(from_history_form 'D:\\projects\\foo')" "D:/projects/foo"
+}
+
+test_from_history_form_windows_byte_exact() {
+    PATH_ENCODING="windows"
+    local got_hex
+    got_hex=$(printf '%s' "$(from_history_form 'D:\\projects\\foo')" | LC_ALL=C od -An -tx1 | tr -d ' \n')
+    # Expected: D:/projects/foo as raw bytes — 2f per separator
+    assert_eq "$got_hex" "443a2f70726f6a656374732f666f6f"
+}
+
+test_to_from_roundtrip_basic() {
+    PATH_ENCODING="windows"
+    local sample="D:/projects/foo"
+    assert_eq "$(from_history_form "$(to_history_form "$sample")")" "$sample"
+}
+
+test_to_from_roundtrip_non_ascii() {
+    PATH_ENCODING="windows"
+    local sample='D:/Документы/foo'
+    assert_eq "$(from_history_form "$(to_history_form "$sample")")" "$sample"
+}
+
+test_to_from_roundtrip_with_spaces() {
+    PATH_ENCODING="windows"
+    local sample='D:/My Projects/cool app'
+    assert_eq "$(from_history_form "$(to_history_form "$sample")")" "$sample"
+}
+
+test_to_from_roundtrip_with_parens() {
+    PATH_ENCODING="windows"
+    local sample='D:/foo (copy)/bar'
+    assert_eq "$(from_history_form "$(to_history_form "$sample")")" "$sample"
+}
+
+test_is_absolute_path_posix_relative_rejected() {
+    PATH_ENCODING="posix"
+    if is_absolute_path "rel/path"; then
+        echo "  rel/path should not be absolute"
+        return 1
+    fi
+}
+
+test_is_absolute_path_windows_forms_accepted() {
+    PATH_ENCODING="windows"
+    is_absolute_path "D:/foo"   || { echo "  D:/foo should be absolute"; return 1; }
+    is_absolute_path 'D:\foo'   || { echo "  D:\\foo should be absolute"; return 1; }
+    is_absolute_path "/d/foo"   || { echo "  /d/foo should be absolute"; return 1; }
+}
+
+test_encode_path_unc_documented() {
+    # UNC handling is out of scope; encoded form indistinguishable.
+    # Test pins this behavior as baseline for improvement.
+    PATH_ENCODING="windows"
+    local back fwd
+    back=$(encode_path '\\server\share\foo')
+    fwd=$(encode_path '//server/share/foo')
+    assert_eq "$back" "--server-share-foo"
+    assert_eq "$fwd"  "--server-share-foo"
+}
+
+# ============================================================================
+# WINDOWS MODE - INTEGRATION TESTS
+# ============================================================================
+
+test_win_list_with_real_projects() {
+    create_mock_windows_project "$TEST_DIR/proj-a"
+    create_mock_windows_project "$TEST_DIR/proj-b"
+
+    PATH_ENCODING="windows"
+    local proj_a_win proj_b_win
+    proj_a_win=$(get_absolute_path "$TEST_DIR/proj-a") || return 1
+    proj_b_win=$(get_absolute_path "$TEST_DIR/proj-b") || return 1
+
+    local output
+    output=$("$SCRIPT" --encoding windows --list 2>&1) || return 1
+
+    if ! echo "$output" | grep -qF -- "$proj_a_win"; then
+        echo "  Expected proj-a in Windows form in output"
+        echo "  Output: $output"
+        return 1
+    fi
+    if ! echo "$output" | grep -qF -- "$proj_b_win"; then
+        echo "  Expected proj-b in Windows form in output"
+        echo "  Output: $output"
+        return 1
+    fi
+    # User-facing output should be in filesystem form, not history form.
+    if echo "$output" | grep -qE '\\\\'; then
+        echo "  Output should not contain double-backslash JSON-escape form"
+        echo "  Output: $output"
+        return 1
+    fi
+}
+
+test_win_verify_broken() {
+    create_mock_windows_project "$TEST_DIR/broken-proj"
+
+    PATH_ENCODING="windows"
+    local proj_win
+    proj_win=$(get_absolute_path "$TEST_DIR/broken-proj") || return 1
+
+    rm -rf "$TEST_DIR/broken-proj"
+
+    local output
+    output=$("$SCRIPT" --encoding windows --verify 2>&1) || return 1
+
+    if ! echo "$output" | grep -qF -- "$proj_win"; then
+        echo "  Expected broken path (Windows form) in verify output"
+        echo "  Output: $output"
+        return 1
+    fi
+    if echo "$output" | grep -qE '\\\\'; then
+        echo "  Output should not contain double-backslash JSON-escape form"
+        echo "  Output: $output"
+        return 1
+    fi
+}
+
+test_win_move_basic() {
+    create_mock_windows_project "$TEST_DIR/source-proj"
+
+    PATH_ENCODING="windows"
+    local source_win dest_win source_encoded dest_encoded
+    source_win=$(get_absolute_path "$TEST_DIR/source-proj") || return 1
+    dest_win=$(get_absolute_path "$TEST_DIR/dest-proj") || return 1
+    source_encoded=$(encode_path "$source_win")
+    dest_encoded=$(encode_path "$dest_win")
+
+    "$SCRIPT" --encoding windows "$source_win" "$dest_win" -f || return 1
+
+    assert_not_exists "$TEST_DIR/source-proj"           "Source folder should be gone" || return 1
+    assert_dir_exists "$TEST_DIR/dest-proj"             "Destination folder should exist" || return 1
+    assert_not_exists "$MOCK_CLAUDE_DIR/projects/$source_encoded" \
+        "Old encoded session folder should be gone" || return 1
+    assert_dir_exists "$MOCK_CLAUDE_DIR/projects/$dest_encoded" \
+        "New encoded session folder should exist" || return 1
+
+    local source_hist dest_hist
+    source_hist=$(to_history_form "$source_win")
+    dest_hist=$(to_history_form "$dest_win")
+    assert_not_contains "$MOCK_CLAUDE_DIR/history.jsonl" "$source_hist" \
+        "History should not contain old path" || return 1
+    assert_contains "$MOCK_CLAUDE_DIR/history.jsonl" "$dest_hist" \
+        "History should contain new path" || return 1
+
+
+}
+
+test_win_fix_explicit() {
+    create_mock_windows_project "$TEST_DIR/old-loc"
+
+    PATH_ENCODING="windows"
+    local old_win
+    old_win=$(get_absolute_path "$TEST_DIR/old-loc") || return 1
+
+    # Move project outside of clamp (history.jsonl will reference missing path).
+    mkdir -p "$TEST_DIR/new-loc"
+    cp -R "$TEST_DIR/old-loc/." "$TEST_DIR/new-loc/"
+    rm -rf "$TEST_DIR/old-loc"
+
+    local new_win old_encoded new_encoded
+    new_win=$(get_absolute_path "$TEST_DIR/new-loc") || return 1
+    old_encoded=$(encode_path "$old_win")
+    new_encoded=$(encode_path "$new_win")
+
+    "$SCRIPT" --encoding windows --fix --from "$old_win" --to "$new_win" -f || return 1
+
+    assert_not_exists "$MOCK_CLAUDE_DIR/projects/$old_encoded" || return 1
+    assert_dir_exists "$MOCK_CLAUDE_DIR/projects/$new_encoded" || return 1
+
+    local new_hist old_hist
+    new_hist=$(to_history_form "$new_win")
+    old_hist=$(to_history_form "$old_win")
+    assert_contains "$MOCK_CLAUDE_DIR/history.jsonl" "$new_hist" || return 1
+    assert_not_contains "$MOCK_CLAUDE_DIR/history.jsonl" "$old_hist" || return 1
+
+
+}
+
+test_win_fix_auto_find_no_posix_leak() {
+    create_mock_windows_project "$TEST_DIR/auto-proj"
+
+    PATH_ENCODING="windows"
+    local old_win
+    old_win=$(get_absolute_path "$TEST_DIR/auto-proj") || return 1
+
+    # Manual mv to a location find can discover (under $HOME = $TEST_DIR)
+    mkdir -p "$TEST_DIR/new-home"
+    mv "$TEST_DIR/auto-proj" "$TEST_DIR/new-home/auto-proj"
+
+    local new_win
+    new_win=$(get_absolute_path "$TEST_DIR/new-home/auto-proj") || return 1
+
+    "$SCRIPT" --encoding windows --fix -f || return 1
+
+    local new_hist
+    new_hist=$(to_history_form "$new_win")
+    assert_contains "$MOCK_CLAUDE_DIR/history.jsonl" "$new_hist" \
+        "History should contain new Windows-form path after auto-fix" || return 1
+
+    # Regression check: no POSIX-mounted /c/... leak in history.jsonl.
+    if grep -qE '"project":"/[a-z]/' "$MOCK_CLAUDE_DIR/history.jsonl"; then
+        echo "  history.jsonl contains a POSIX-mounted-form path"
+        echo "  Indicates cd && pwd POSIX-form leak regression"
+        cat "$MOCK_CLAUDE_DIR/history.jsonl"
+        return 1
+    fi
+}
+
+test_win_move_with_spaces() {
+    create_mock_windows_project "$TEST_DIR/my proj"
+
+    PATH_ENCODING="windows"
+    local source_win dest_win dest_encoded
+    source_win=$(get_absolute_path "$TEST_DIR/my proj") || return 1
+    dest_win=$(get_absolute_path "$TEST_DIR/new proj") || return 1
+    dest_encoded=$(encode_path "$dest_win")
+
+    "$SCRIPT" --encoding windows "$source_win" "$dest_win" -f || return 1
+
+    assert_not_exists "$TEST_DIR/my proj"           "Source with space should be gone" || return 1
+    assert_dir_exists "$TEST_DIR/new proj"          "Destination with space should exist" || return 1
+    assert_dir_exists "$MOCK_CLAUDE_DIR/projects/$dest_encoded" \
+        "New encoded session folder should exist" || return 1
+
+    local dest_hist
+    dest_hist=$(to_history_form "$dest_win")
+    assert_contains "$MOCK_CLAUDE_DIR/history.jsonl" "$dest_hist" \
+        "History should contain new Windows-form path (with spaces)" || return 1
+}
+
+test_encoding_flag_validation() {
+    if ! "$SCRIPT" --encoding posix --list > /dev/null 2>&1; then
+        echo "  --encoding posix should be accepted"
+        return 1
+    fi
+    if ! "$SCRIPT" --encoding windows --list > /dev/null 2>&1; then
+        echo "  --encoding windows should be accepted"
+        return 1
+    fi
+    assert_fails "Invalid --encoding value should be rejected" \
+        "$SCRIPT" --encoding invalid --list || return 1
+    assert_fails "--encoding with no argument should be rejected" \
+        "$SCRIPT" --encoding || return 1
+}
+
+test_windows_native_drive_and_ascii_encoding() {
+    PATH_ENCODING=windows
+    assert_eq "$(encode_path /d)" 'D--' || return 1
+    assert_eq "$(encode_path 'd:/projects/foo')" 'D--projects-foo' || return 1
+    assert_eq "$(encode_path 'c:\Users\angel\Claude Projects\foo')"         'C--Users-angel-Claude-Projects-foo' || return 1
+    assert_eq "$(encode_path 'c:/foo_bar.v2')" 'C--foo-bar-v2'
+}
+
+test_posix_rejects_windows_absolute_paths() {
+    PATH_ENCODING=posix
+    # Return 1 when the helper itself is unavailable.
+    local status=0
+    is_absolute_path 'C:/app' || status=$?
+    assert_eq "$status" 1 || return 1
+    status=0
+    is_absolute_path 'C:\app' || status=$?
+    assert_eq "$status" 1
+}
+
+test_win_custom_config_dir() {
+    local default_dir="$MOCK_CLAUDE_DIR"
+    export CLAUDE_CONFIG_DIR="$TEST_DIR/custom config"
+    MOCK_CLAUDE_DIR="$CLAUDE_CONFIG_DIR"
+    create_mock_windows_project "$TEST_DIR/src" || return 1
+    PATH_ENCODING=windows
+    local dest dest_encoded
+    dest=$(get_absolute_path "$TEST_DIR/dst") || return 1
+    dest_encoded=$(encode_path "$dest") || return 1
+    "$SCRIPT" --encoding windows "$TEST_DIR/src" "$dest" -f || return 1
+    assert_exists "$CLAUDE_CONFIG_DIR/projects/$dest_encoded/session1.jsonl" || return 1
+    assert_contains "$CLAUDE_CONFIG_DIR/history.jsonl" "$(to_history_form "$dest")" || return 1
+    assert_eq "$(ls -A "$default_dir/projects")" "" || return 1
+    assert_eq "$(cat "$default_dir/history.jsonl")" ""
+}
+
 # ============================================================================
 # MAIN
 # ============================================================================
@@ -2410,6 +2808,38 @@ main() {
         test_move_parents_with_dotdot_after_missing_ancestor
         test_move_same_encoding_refuses_file_at_root
         test_fix_same_encoding_refuses_file_at_root
+        # Windows path handling — helper tests
+        test_encode_path_posix_basic
+        test_encode_path_windows_git_bash_form
+        test_encode_path_windows_forward_slash
+        test_encode_path_windows_backslash
+        test_encode_path_windows_lowercase_drive
+        test_encode_path_windows_deep_multi_segment
+        test_encode_path_hyphen_collision_documented
+        test_to_history_form_posix_identity
+        test_to_history_form_windows
+        test_to_history_form_windows_byte_exact
+        test_from_history_form_posix_identity
+        test_from_history_form_windows
+        test_from_history_form_windows_byte_exact
+        test_to_from_roundtrip_basic
+        test_to_from_roundtrip_non_ascii
+        test_to_from_roundtrip_with_spaces
+        test_to_from_roundtrip_with_parens
+        test_is_absolute_path_posix_relative_rejected
+        test_is_absolute_path_windows_forms_accepted
+        test_encode_path_unc_documented
+        # Windows mode — integration tests
+        test_win_list_with_real_projects
+        test_win_verify_broken
+        test_win_move_basic
+        test_win_fix_explicit
+        test_win_fix_auto_find_no_posix_leak
+        test_win_move_with_spaces
+        test_encoding_flag_validation
+        test_windows_native_drive_and_ascii_encoding
+        test_posix_rejects_windows_absolute_paths
+        test_win_custom_config_dir
     )
 
     # Run specific test or all tests

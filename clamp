@@ -152,7 +152,8 @@ EOF
 # not just "/" — so "_", ".", " " etc. all become "-" as well.
 encode_path() {
     local path="$1"
-    echo "${path//[^A-Za-z0-9]/-}"
+    # Letters are spelled out: a range like A-Z is locale-dependent in bash 3.2
+    echo "${path//[^ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789]/-}"
 }
 
 # Get absolute path (works on macOS and Linux)
@@ -1063,7 +1064,8 @@ execute_move() {
     log_success "Moved project to: $DEST_ABS"
 
     # Step 3: Rename history folder
-    if [[ -d "$PROJECTS_DIR/$OLD_ENCODED" ]]; then
+    # Different paths can share an encoding (e.g. my_app and my-app); then there is nothing to rename
+    if [[ -d "$PROJECTS_DIR/$OLD_ENCODED" && "$OLD_ENCODED" != "$NEW_ENCODED" ]]; then
         log_info "Renaming history folder..."
         mv "$PROJECTS_DIR/$OLD_ENCODED" "$PROJECTS_DIR/$NEW_ENCODED"
         HISTORY_FOLDER_MOVED=true

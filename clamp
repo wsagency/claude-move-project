@@ -147,10 +147,13 @@ What gets migrated:
 EOF
 }
 
-# Convert path to Claude's encoded format: /path/to/dir -> -path-to-dir
+# Convert path to Claude's encoded format: /path/to/my_dir.v2 -> -path-to-my-dir-v2
+# Claude Code replaces every character that is not a letter or digit with "-",
+# not just "/" — so "_", ".", " " etc. all become "-" as well.
 encode_path() {
     local path="$1"
-    echo "${path//\//-}"
+    # Letters are spelled out: a range like A-Z is locale-dependent in bash 3.2
+    echo "${path//[^ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789]/-}"
 }
 
 # Get absolute path (works on macOS and Linux)
@@ -1061,7 +1064,8 @@ execute_move() {
     log_success "Moved project to: $DEST_ABS"
 
     # Step 3: Rename history folder
-    if [[ -d "$PROJECTS_DIR/$OLD_ENCODED" ]]; then
+    # Different paths can share an encoding (e.g. my_app and my-app); then there is nothing to rename
+    if [[ -d "$PROJECTS_DIR/$OLD_ENCODED" && "$OLD_ENCODED" != "$NEW_ENCODED" ]]; then
         log_info "Renaming history folder..."
         mv "$PROJECTS_DIR/$OLD_ENCODED" "$PROJECTS_DIR/$NEW_ENCODED"
         HISTORY_FOLDER_MOVED=true
@@ -1396,7 +1400,7 @@ execute_list() {
     if [[ -n "$seen" ]]; then
         while IFS= read -r kp; do
             [[ -z "$kp" ]] && continue
-            known_encoded="${known_encoded}${known_encoded:+$'\n'}${kp//\//-}"
+            known_encoded="${known_encoded}${known_encoded:+$'\n'}$(encode_path "$kp")"
         done <<< "$seen"
     fi
 
@@ -1432,7 +1436,7 @@ execute_list() {
         local first=true
         while IFS= read -r proj_path; do
             [[ -z "$proj_path" ]] && continue
-            local encoded="${proj_path//\//-}"
+            local encoded="$(encode_path "$proj_path")"
             local sessions
             sessions=$(count_sessions "$encoded")
             local size="0"
@@ -1476,7 +1480,7 @@ execute_list() {
 
         while IFS= read -r proj_path; do
             [[ -z "$proj_path" ]] && continue
-            local encoded="${proj_path//\//-}"
+            local encoded="$(encode_path "$proj_path")"
             local sessions
             sessions=$(count_sessions "$encoded")
             local status_icon status_label
@@ -1556,7 +1560,7 @@ execute_verify() {
     if [[ -n "$unique_projects" ]]; then
         while IFS= read -r pp; do
             [[ -z "$pp" ]] && continue
-            known_encoded="${known_encoded}${known_encoded:+$'\n'}${pp//\//-}"
+            known_encoded="${known_encoded}${known_encoded:+$'\n'}$(encode_path "$pp")"
         done <<< "$unique_projects"
     fi
 
@@ -1603,7 +1607,7 @@ execute_verify() {
         if [[ -n "$unique_hist" ]]; then
             while IFS= read -r proj_path; do
                 [[ -z "$proj_path" ]] && continue
-                local encoded="${proj_path//\//-}"
+                local encoded="$(encode_path "$proj_path")"
                 if [[ -d "$proj_path" && ! -d "$PROJECTS_DIR/$encoded" ]]; then
                     if [[ $missing_sessions -eq 0 ]]; then
                         echo -e "  ${YELLOW}Projects with history entries but no session folder:${NC}"
@@ -1645,7 +1649,7 @@ execute_prune() {
     if [[ -n "$unique_projects" ]]; then
         while IFS= read -r pp; do
             [[ -z "$pp" ]] && continue
-            known_encoded="${known_encoded}${known_encoded:+$'\n'}${pp//\//-}"
+            known_encoded="${known_encoded}${known_encoded:+$'\n'}$(encode_path "$pp")"
         done <<< "$unique_projects"
     fi
 
@@ -1721,7 +1725,7 @@ execute_prune() {
 
 # Execute info operation
 execute_info() {
-    local encoded="${SOURCE_ABS//\//-}"
+    local encoded="$(encode_path "$SOURCE_ABS")"
 
     echo ""
     echo "Claude Code Project Info"
@@ -1814,8 +1818,8 @@ execute_fix() {
 execute_fix_explicit() {
     local old_path="$1"
     local new_path="$2"
-    local old_encoded="${old_path//\//-}"
-    local new_encoded="${new_path//\//-}"
+    local old_encoded="$(encode_path "$old_path")"
+    local new_encoded="$(encode_path "$new_path")"
 
     log_info "Fixing: $old_path → $new_path"
     echo ""
@@ -2006,7 +2010,7 @@ execute_fix_auto() {
     if [[ -n "$unique_projects" ]]; then
         while IFS= read -r kp; do
             [[ -z "$kp" ]] && continue
-            known_encoded="${known_encoded}${known_encoded:+$'\n'}${kp//\//-}"
+            known_encoded="${known_encoded}${known_encoded:+$'\n'}$(encode_path "$kp")"
         done <<< "$unique_projects"
     fi
 

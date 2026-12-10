@@ -1160,6 +1160,349 @@ test_fix_merges_existing_history_folder() {
         "Old nested history folder should be gone after the merge" || return 1
 }
 
+# Print a projects tree as sorted "path checksum" lines (directories end in
+# "/"), so a rollback can be compared byte for byte with the original state
+snapshot_tree() {
+    local root="$1"
+    (
+        cd "$root" || exit 1
+        find . -print | LC_ALL=C sort | while IFS= read -r p; do
+            if [[ -f "$p" ]]; then
+                printf '%s %s\n' "$p" "$(cksum < "$p")"
+            else
+                printf '%s/\n' "$p"
+            fi
+        done
+    )
+}
+
+# Put a sed wrapper first in PATH that fails on in-place edits (-i) and
+# passes everything else to the real sed. clamp edits history.jsonl with
+# sed -i as its last step, so this forces a failure after every folder has
+# been renamed or merged. Unlike chmod 444 it also fails when run as root.
+make_failing_sed() {
+    local bin="$TEST_DIR/failbin"
+    local real_sed
+    real_sed=$(command -v sed)
+    mkdir -p "$bin"
+    cat > "$bin/sed" <<WRAPPER
+#!/bin/sh
+for arg in "\$@"; do
+    if [ "\$arg" = "-i" ]; then
+        echo "sed: forced failure for rollback test" >&2
+        exit 1
+    fi
+done
+exec "$real_sed" "\$@"
+WRAPPER
+    chmod +x "$bin/sed"
+    printf '%s\n' "$bin"
+}
+
+# Assert two snapshots are identical, printing the difference otherwise
+assert_same_snapshot() {
+    local before="$1"
+    local after="$2"
+    local msg="$3"
+    if [[ "$before" == "$after" ]]; then
+        return 0
+    fi
+    echo "  Assertion failed: $msg"
+    diff <(printf '%s\n' "$before") <(printf '%s\n' "$after") | sed 's/^/    /'
+    return 1
+}
+
+test_move_twice_keeps_nested_history() {
+    # clamp never rewrites the cwd recorded in session files, so after the
+    # first move the nested folder still records the original path. The
+    # second move must still recognize it (via history.jsonl).
+    create_mock_project "$TEST_DIR/a"
+    mkdir -p "$TEST_DIR/a/sub"
+    local a_enc b_enc c_enc
+    a_enc="$(encode_path "$TEST_DIR/a")"
+    b_enc="$(encode_path "$TEST_DIR/b")"
+    c_enc="$(encode_path "$TEST_DIR/c")"
+    create_mock_history_folder "${a_enc}-sub" "$TEST_DIR/a/sub"
+
+    "$SCRIPT" "$TEST_DIR/a" "$TEST_DIR/b" -f
+    assert_dir_exists "$MOCK_CLAUDE_DIR/projects/${b_enc}-sub" \
+        "First move should rename the nested folder" || return 1
+
+    "$SCRIPT" "$TEST_DIR/b" "$TEST_DIR/c" -f
+
+    assert_not_exists "$MOCK_CLAUDE_DIR/projects/${b_enc}-sub" \
+        "Nested folder must not be stranded by the second move" || return 1
+    assert_exists "$MOCK_CLAUDE_DIR/projects/${c_enc}-sub/session1.jsonl" \
+        "Nested session should follow the second move" || return 1
+    assert_contains "$MOCK_CLAUDE_DIR/history.jsonl" "\"project\":\"$TEST_DIR/c/sub\"" \
+        "Nested history entry should point to the final path" || return 1
+}
+
+test_fix_nested_with_stale_cwd() {
+    # State after an earlier clamp move /a -> /b followed by a manual
+    # mv /b -> /c: folders are named after /b, cwd values still say /a
+    local a_abs="$TEST_DIR/a" b_abs="$TEST_DIR/b" c_abs="$TEST_DIR/c"
+    mkdir -p "$c_abs/sub"
+    local b_enc c_enc
+    b_enc="$(encode_path "$b_abs")"
+    c_enc="$(encode_path "$c_abs")"
+    mkdir -p "$MOCK_CLAUDE_DIR/projects/$b_enc" "$MOCK_CLAUDE_DIR/projects/${b_enc}-sub"
+    echo "{\"type\":\"session\",\"cwd\":\"$a_abs\"}" > "$MOCK_CLAUDE_DIR/projects/$b_enc/session1.jsonl"
+    echo "{\"type\":\"session\",\"cwd\":\"$a_abs/sub\"}" > "$MOCK_CLAUDE_DIR/projects/${b_enc}-sub/session1.jsonl"
+    {
+        echo "{\"project\":\"$b_abs\",\"session\":\"session1\"}"
+        echo "{\"project\":\"$b_abs/sub\",\"session\":\"session1\"}"
+    } >> "$MOCK_CLAUDE_DIR/history.jsonl"
+
+    "$SCRIPT" --fix --from "$b_abs" --to "$c_abs" -f
+
+    assert_not_exists "$MOCK_CLAUDE_DIR/projects/${b_enc}-sub" \
+        "Nested folder with a stale cwd must not be stranded" || return 1
+    assert_exists "$MOCK_CLAUDE_DIR/projects/${c_enc}-sub/session1.jsonl" \
+        "Nested folder should be renamed by --fix" || return 1
+    assert_contains "$MOCK_CLAUDE_DIR/history.jsonl" "\"project\":\"$c_abs/sub\"" \
+        "Nested history entry should point to the new path" || return 1
+}
+
+test_move_prefix_extending_name() {
+    # /w/proj -> /w/proj-v2: the new root name starts with "<old root>-",
+    # so it must never be treated as a nested folder of the old root
+    create_mock_project "$TEST_DIR/proj"
+    local source_abs="$TEST_DIR/proj"
+    local dest_abs="$TEST_DIR/proj-v2"
+    local old_enc new_enc
+    old_enc="$(encode_path "$source_abs")"
+    new_enc="$(encode_path "$dest_abs")"
+    mkdir -p "$source_abs/sub" "$source_abs/v2"
+    # Root session resumed from subdirectories (multi-cwd)
+    {
+        echo "{\"type\":\"session\",\"cwd\":\"$source_abs\"}"
+        echo "{\"type\":\"session\",\"cwd\":\"$source_abs/sub\"}"
+        echo "{\"type\":\"session\",\"cwd\":\"$source_abs/v2\"}"
+    } > "$MOCK_CLAUDE_DIR/projects/$old_enc/session1.jsonl"
+    create_mock_history_folder "${old_enc}-sub" "$source_abs/sub"
+
+    "$SCRIPT" "$source_abs" "$dest_abs" -f
+
+    assert_exists "$MOCK_CLAUDE_DIR/projects/$new_enc/session1.jsonl" \
+        "Root history folder should be at the new name" || return 1
+    assert_not_exists "$MOCK_CLAUDE_DIR/projects/${new_enc}-v2" \
+        "Root history folder must not be renamed a second time" || return 1
+    assert_exists "$MOCK_CLAUDE_DIR/projects/${new_enc}-sub/session1.jsonl" \
+        "Nested history folder should be renamed" || return 1
+    assert_not_exists "$MOCK_CLAUDE_DIR/projects/$old_enc" \
+        "Old root history folder should be gone" || return 1
+}
+
+test_move_same_encoding_with_nested() {
+    # my_app and my-app share an encoding, so root and nested folders
+    # already have the right names and must not be merged into themselves
+    create_mock_project "$TEST_DIR/my_app"
+    local source_abs="$TEST_DIR/my_app"
+    local dest_abs="$TEST_DIR/my-app"
+    local enc
+    enc="$(encode_path "$source_abs")"
+    mkdir -p "$source_abs/sub"
+    create_mock_history_folder "${enc}-sub" "$source_abs/sub"
+
+    local output
+    output=$("$SCRIPT" "$source_abs" "$dest_abs" -f 2>&1)
+
+    assert_exists "$MOCK_CLAUDE_DIR/projects/$enc/session1.jsonl" \
+        "Root session should stay in place" || return 1
+    assert_exists "$MOCK_CLAUDE_DIR/projects/${enc}-sub/session1.jsonl" \
+        "Nested session should stay in place" || return 1
+    assert_contains "$MOCK_CLAUDE_DIR/history.jsonl" "\"project\":\"$dest_abs/sub\"" \
+        "Nested history entry should point to the new path" || return 1
+    if echo "$output" | grep -qi "merging"; then
+        echo "  Assertion failed: a folder must not be merged into itself"
+        echo "$output" | sed 's/^/    /'
+        return 1
+    fi
+}
+
+test_fix_same_encoding_with_nested() {
+    local old_abs="$TEST_DIR/my_app"
+    local new_abs="$TEST_DIR/my-app"
+    local enc
+    enc="$(encode_path "$old_abs")"
+    mkdir -p "$new_abs/sub"
+    create_mock_history_folder "$enc" "$old_abs"
+    create_mock_history_folder "${enc}-sub" "$old_abs/sub"
+
+    local output
+    output=$("$SCRIPT" --fix --from "$old_abs" --to "$new_abs" -f 2>&1)
+
+    assert_exists "$MOCK_CLAUDE_DIR/projects/$enc/session1.jsonl" \
+        "Root session should stay in place" || return 1
+    assert_exists "$MOCK_CLAUDE_DIR/projects/${enc}-sub/session1.jsonl" \
+        "Nested session should stay in place" || return 1
+    assert_contains "$MOCK_CLAUDE_DIR/history.jsonl" "\"project\":\"$new_abs/sub\"" \
+        "Nested history entry should point to the new path" || return 1
+    if echo "$output" | grep -qi "merging"; then
+        echo "  Assertion failed: a folder must not be merged into itself"
+        echo "$output" | sed 's/^/    /'
+        return 1
+    fi
+}
+
+test_move_skips_sibling_with_stray_cwd() {
+    # A look-alike sibling with one stray cwd inside the source must not be
+    # captured: the cwd has to encode to the folder's own name
+    create_mock_project "$TEST_DIR/proj"
+    local source_abs="$TEST_DIR/proj"
+    local dest_abs="$TEST_DIR/other"
+    local sibling_enc
+    sibling_enc="$(encode_path "$TEST_DIR/proj-api")"
+    mkdir -p "$TEST_DIR/proj-api" "$source_abs/sub"
+    mkdir -p "$MOCK_CLAUDE_DIR/projects/$sibling_enc"
+    {
+        echo "{\"type\":\"session\",\"cwd\":\"$TEST_DIR/proj-api\"}"
+        echo "{\"type\":\"session\",\"cwd\":\"$source_abs/sub\"}"
+    } > "$MOCK_CLAUDE_DIR/projects/$sibling_enc/session1.jsonl"
+    echo "{\"project\":\"$TEST_DIR/proj-api\",\"session\":\"session1\"}" >> "$MOCK_CLAUDE_DIR/history.jsonl"
+
+    "$SCRIPT" "$source_abs" "$dest_abs" -f
+
+    assert_exists "$MOCK_CLAUDE_DIR/projects/$sibling_enc/session1.jsonl" \
+        "Sibling history folder should be untouched" || return 1
+    assert_not_exists "$MOCK_CLAUDE_DIR/projects/$(encode_path "$dest_abs")-api" \
+        "Sibling must not be renamed with the moved project" || return 1
+}
+
+test_move_merges_colliding_memory_dir() {
+    # Both folders have memory/: its contents must be merged too, otherwise
+    # the old memory stays in an orphaned folder that --prune may delete
+    create_mock_project "$TEST_DIR/proj"
+    local source_abs="$TEST_DIR/proj"
+    local dest_abs="$TEST_DIR/dest"
+    local old_enc new_enc
+    old_enc="$(encode_path "$source_abs")"
+    new_enc="$(encode_path "$dest_abs")"
+    mkdir -p "$MOCK_CLAUDE_DIR/projects/$old_enc/memory/topics"
+    echo "old note" > "$MOCK_CLAUDE_DIR/projects/$old_enc/memory/old-note.md"
+    echo "old topic" > "$MOCK_CLAUDE_DIR/projects/$old_enc/memory/topics/a.md"
+    mkdir -p "$MOCK_CLAUDE_DIR/projects/$new_enc/memory"
+    echo '{"type":"session","data":"new"}' > "$MOCK_CLAUDE_DIR/projects/$new_enc/session2.jsonl"
+    echo "new note" > "$MOCK_CLAUDE_DIR/projects/$new_enc/memory/new-note.md"
+
+    "$SCRIPT" "$source_abs" "$dest_abs" -f
+
+    local dst="$MOCK_CLAUDE_DIR/projects/$new_enc"
+    assert_exists "$dst/session1.jsonl" "Old session should be merged" || return 1
+    assert_exists "$dst/memory/old-note.md" "Old memory file should be merged into memory/" || return 1
+    assert_exists "$dst/memory/topics/a.md" "Old memory subfolder should be merged" || return 1
+    assert_exists "$dst/memory/new-note.md" "Existing memory file should be kept" || return 1
+    assert_not_exists "$MOCK_CLAUDE_DIR/projects/$old_enc" \
+        "Old history folder should be gone once fully merged" || return 1
+}
+
+test_move_rollback_restores_memory_merge() {
+    create_mock_project "$TEST_DIR/proj"
+    local source_abs="$TEST_DIR/proj"
+    local dest_abs="$TEST_DIR/dest"
+    local old_enc new_enc
+    old_enc="$(encode_path "$source_abs")"
+    new_enc="$(encode_path "$dest_abs")"
+    mkdir -p "$MOCK_CLAUDE_DIR/projects/$old_enc/memory/topics" "$MOCK_CLAUDE_DIR/projects/$old_enc/memory/empty"
+    echo "old index" > "$MOCK_CLAUDE_DIR/projects/$old_enc/memory/MEMORY.md"
+    echo "old note" > "$MOCK_CLAUDE_DIR/projects/$old_enc/memory/old-note.md"
+    echo "old topic" > "$MOCK_CLAUDE_DIR/projects/$old_enc/memory/topics/a.md"
+    # memory/empty exists on both sides: the emptied source copy is removed
+    # by the merge and must be recreated by the rollback
+    mkdir -p "$MOCK_CLAUDE_DIR/projects/$new_enc/memory/topics" "$MOCK_CLAUDE_DIR/projects/$new_enc/memory/empty"
+    echo '{"type":"session","data":"new"}' > "$MOCK_CLAUDE_DIR/projects/$new_enc/session2.jsonl"
+    echo "new index" > "$MOCK_CLAUDE_DIR/projects/$new_enc/memory/MEMORY.md"
+    echo "new topic" > "$MOCK_CLAUDE_DIR/projects/$new_enc/memory/topics/b.md"
+    mkdir -p "$source_abs/sub"
+    create_mock_history_folder "${old_enc}-sub" "$source_abs/sub"
+
+    local before history_before failbin
+    before=$(snapshot_tree "$MOCK_CLAUDE_DIR/projects")
+    history_before=$(cksum < "$MOCK_CLAUDE_DIR/history.jsonl")
+    failbin=$(make_failing_sed)
+
+    if PATH="$failbin:$PATH" "$SCRIPT" "$source_abs" "$dest_abs" -f; then
+        echo "  Assertion failed: move should fail when history.jsonl cannot be updated"
+        return 1
+    fi
+
+    assert_same_snapshot "$before" "$(snapshot_tree "$MOCK_CLAUDE_DIR/projects")" \
+        "Rollback should restore every history folder byte for byte" || return 1
+    if [[ "$history_before" != "$(cksum < "$MOCK_CLAUDE_DIR/history.jsonl")" ]]; then
+        echo "  Assertion failed: history.jsonl should be restored"
+        return 1
+    fi
+    assert_dir_exists "$source_abs" "Project folder should be moved back" || return 1
+    assert_not_exists "$dest_abs" "Destination should be gone after rollback" || return 1
+}
+
+test_fix_rollback_restores_merge_and_nested() {
+    # A failure while updating history.jsonl must undo the main merge
+    # (including memory/), nested renames and nested merges
+    local old_abs="$TEST_DIR/old-location"
+    local new_abs="$TEST_DIR/new-location"
+    local old_enc new_enc
+    old_enc="$(encode_path "$old_abs")"
+    new_enc="$(encode_path "$new_abs")"
+    mkdir -p "$new_abs/webapp" "$new_abs/tools"
+    create_mock_history_folder "$old_enc" "$old_abs"
+    mkdir -p "$MOCK_CLAUDE_DIR/projects/$old_enc/memory"
+    echo "old index" > "$MOCK_CLAUDE_DIR/projects/$old_enc/memory/MEMORY.md"
+    echo "old note" > "$MOCK_CLAUDE_DIR/projects/$old_enc/memory/old-note.md"
+    create_mock_history_folder "${old_enc}-webapp" "$old_abs/webapp"
+    create_mock_history_folder "${old_enc}-tools" "$old_abs/tools"
+    mkdir -p "$MOCK_CLAUDE_DIR/projects/$new_enc/memory" "$MOCK_CLAUDE_DIR/projects/${new_enc}-tools"
+    echo '{"type":"session","data":"new"}' > "$MOCK_CLAUDE_DIR/projects/$new_enc/session2.jsonl"
+    echo "new index" > "$MOCK_CLAUDE_DIR/projects/$new_enc/memory/MEMORY.md"
+    echo '{"type":"session","data":"new"}' > "$MOCK_CLAUDE_DIR/projects/${new_enc}-tools/session2.jsonl"
+
+    local before history_before failbin
+    before=$(snapshot_tree "$MOCK_CLAUDE_DIR/projects")
+    history_before=$(cksum < "$MOCK_CLAUDE_DIR/history.jsonl")
+    failbin=$(make_failing_sed)
+
+    if PATH="$failbin:$PATH" "$SCRIPT" --fix --from "$old_abs" --to "$new_abs" -f; then
+        echo "  Assertion failed: fix should fail when history.jsonl cannot be updated"
+        return 1
+    fi
+
+    assert_same_snapshot "$before" "$(snapshot_tree "$MOCK_CLAUDE_DIR/projects")" \
+        "Rollback should restore every history folder byte for byte" || return 1
+    if [[ "$history_before" != "$(cksum < "$MOCK_CLAUDE_DIR/history.jsonl")" ]]; then
+        echo "  Assertion failed: history.jsonl should be restored"
+        return 1
+    fi
+    assert_dir_exists "$new_abs" "Fix rollback must not touch the project folder" || return 1
+}
+
+test_fix_rollback_restores_rename() {
+    local old_abs="$TEST_DIR/old-location"
+    local new_abs="$TEST_DIR/new-location"
+    local old_enc
+    old_enc="$(encode_path "$old_abs")"
+    mkdir -p "$new_abs/webapp"
+    create_mock_history_folder "$old_enc" "$old_abs"
+    create_mock_history_folder "${old_enc}-webapp" "$old_abs/webapp"
+
+    local before history_before failbin
+    before=$(snapshot_tree "$MOCK_CLAUDE_DIR/projects")
+    history_before=$(cksum < "$MOCK_CLAUDE_DIR/history.jsonl")
+    failbin=$(make_failing_sed)
+
+    if PATH="$failbin:$PATH" "$SCRIPT" --fix --from "$old_abs" --to "$new_abs" -f; then
+        echo "  Assertion failed: fix should fail when history.jsonl cannot be updated"
+        return 1
+    fi
+
+    assert_same_snapshot "$before" "$(snapshot_tree "$MOCK_CLAUDE_DIR/projects")" \
+        "Rollback should rename the history folders back" || return 1
+    if [[ "$history_before" != "$(cksum < "$MOCK_CLAUDE_DIR/history.jsonl")" ]]; then
+        echo "  Assertion failed: history.jsonl should be restored"
+        return 1
+    fi
+}
+
 # ============================================================================
 # MAIN
 # ============================================================================
@@ -1231,6 +1574,16 @@ main() {
         test_move_nested_multi_cwd_history
         test_move_merges_existing_history_folder
         test_fix_merges_existing_history_folder
+        test_move_twice_keeps_nested_history
+        test_fix_nested_with_stale_cwd
+        test_move_prefix_extending_name
+        test_move_same_encoding_with_nested
+        test_fix_same_encoding_with_nested
+        test_move_skips_sibling_with_stray_cwd
+        test_move_merges_colliding_memory_dir
+        test_move_rollback_restores_memory_merge
+        test_fix_rollback_restores_merge_and_nested
+        test_fix_rollback_restores_rename
     )
 
     # Run specific test or all tests

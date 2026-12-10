@@ -144,6 +144,7 @@ What gets migrated:
   - ~/.claude/projects/[encoded-path]/ (session JSONL files)
   - ~/.claude/history.jsonl (path references updated)
   - .claude/ settings and CLAUDE.md files (within project)
+  Uses \$CLAUDE_CONFIG_DIR instead of ~/.claude when it is set.
 EOF
 }
 

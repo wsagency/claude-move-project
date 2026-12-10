@@ -58,12 +58,7 @@ Update with `brew upgrade clamp`. The tap is refreshed automatically on every re
 
 ### AUR (Arch Linux)
 
-```bash
-# with an AUR helper
-yay -S clamp
-```
-
-Alternatively, download the `PKGBUILD` asset from the [latest release](https://github.com/wsagency/claude-move-project/releases/latest) and run `makepkg -si`.
+The package is not on the AUR yet. Download the `PKGBUILD` asset from the [latest release](https://github.com/wsagency/claude-move-project/releases/latest) and run `makepkg -si`.
 
 ### Debian/Ubuntu
 

@@ -26,9 +26,12 @@ jobs:
   release:
     runs-on: ubuntu-latest
     env:
-      TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+      # Only a boolean here; the token itself is exposed to the publish step alone
+      HAS_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Verify tag matches script version
         run: |
@@ -62,15 +65,16 @@ jobs:
             dist/checksums.txt
 
       - name: Publish formula to Homebrew tap
-        if: env.TAP_TOKEN != ''
+        if: env.HAS_TAP_TOKEN == 'true'
         env:
-          GH_TOKEN: ${{ env.TAP_TOKEN }}
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         run: |
           owner="${GITHUB_REPOSITORY%%/*}"
           tap_repo="$owner/homebrew-tap"
           # Existing file sha is required by the contents API for updates
+          # On 404 gh prints the error JSON to stdout, so reset it explicitly
           existing_sha=$(gh api "repos/$tap_repo/contents/Formula/clamp.rb" \
-            --jq .sha 2>/dev/null || true)
+            --jq .sha 2>/dev/null) || existing_sha=""
           args=(-f message="chore: update clamp to $GITHUB_REF_NAME"
                 -f content="$(base64 -w0 dist/clamp.rb)")
           if [ -n "$existing_sha" ]; then

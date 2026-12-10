@@ -13,7 +13,7 @@
 set -euo pipefail
 
 VERSION="1.4.1"
-CLAUDE_DIR="$HOME/.claude"
+CLAUDE_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 PROJECTS_DIR="$CLAUDE_DIR/projects"
 HISTORY_FILE="$CLAUDE_DIR/history.jsonl"
 
@@ -144,6 +144,7 @@ What gets migrated:
   - ~/.claude/projects/[encoded-path]/ (session JSONL files)
   - ~/.claude/history.jsonl (path references updated)
   - .claude/ settings and CLAUDE.md files (within project)
+  Uses \$CLAUDE_CONFIG_DIR instead of ~/.claude when it is set.
 EOF
 }
 

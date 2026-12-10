@@ -227,10 +227,14 @@ CLAUDE_CONFIG_DIR=~/custom-claude-config clamp ./my-project ~/new-location
 1. Backup `history.jsonl`
 2. Move project folder to destination
 3. Rename history folder in `~/.claude/projects/`, including folders of
-   nested projects (sub-projects and `.claude-worktrees` sessions)
+   nested projects (sub-projects and `.claude-worktrees` sessions). If a
+   destination folder already exists, its contents are merged instead
 4. Update path references in `history.jsonl`, including nested paths
 
-If any step fails, all changes are automatically rolled back.
+If any step fails, all changes are automatically rolled back: merged files go
+back to their original folders, renamed folders get their old names back, and
+`history.jsonl` is restored from the backup. `--fix` rolls back the same way,
+but never touches the project folder itself.
 
 ### Nested Projects
 
@@ -238,9 +242,21 @@ Claude Code treats every working directory as its own project. If you ran
 sessions from a subdirectory (for example `my-project/webapp`), those sessions
 live in a separate encoded folder in `~/.claude/projects/`. Both the move and
 fix operations detect these nested folders and migrate them along with the
-parent. Detection uses the `cwd` recorded in session files (with
-`history.jsonl` as fallback), so sibling projects that merely share a name
-prefix (like `my-project-api`) are left alone.
+parent. A folder counts as nested when a `cwd` recorded in its session files,
+or a project path in `history.jsonl`, lies inside the moved project and
+encodes to exactly that folder's name. Sibling projects that merely share a
+name prefix (like `my-project-api`) are left alone, and nested folders are
+still found on a second move even though their recorded `cwd` keeps the
+original path.
+
+### Existing Destination Folders
+
+If Claude Code was already opened at the new location, the destination history
+folder exists before the move. clamp then merges the old folder into it instead
+of nesting one inside the other. Subfolders present on both sides, such as
+`memory/`, are merged file by file. When a file exists on both sides the
+destination copy is kept, the old copy stays in the old folder, and clamp warns
+you; review that folder before running `--prune`.
 
 ### Fix Operation
 
@@ -297,7 +313,9 @@ The test suite covers:
 - `--parents` flag
 - `--verify` (healthy and broken states)
 - `--info` output
-- `--fix` (explicit paths, auto-detect, nothing broken)
+- `--fix` (explicit paths, auto-detect, nothing broken, rollback)
+- Nested project histories (sub-projects, worktrees, repeated moves, look-alike siblings)
+- Merging into an existing destination history folder, including `memory/`
 - `--prune` (orphaned folders, nothing to prune, dry-run)
 
 Continuous integration runs the suite on Ubuntu and macOS, plus `shellcheck`, on every push and pull request (`.github/workflows/ci.yml`). The macOS job matters because it runs bash 3.2, the oldest version clamp supports.

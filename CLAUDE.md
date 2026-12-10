@@ -39,8 +39,26 @@ The script performs operations in this order (critical for rollback):
 1. Backup `history.jsonl`
 2. Move project folder
 3. Rename history folder in `~/.claude/projects/`, plus nested project
-   folders (sub-projects, worktrees) verified via the `cwd` field in
-   session files
-4. Update path references in `history.jsonl`
+   folders (sub-projects, worktrees). If a destination folder already
+   exists, merge into it (`merge_history_folder`, recursive for subfolders
+   such as `memory/`; colliding files stay in the source with a warning)
+4. Update path references in `history.jsonl` (exact path plus `OLD/` prefix)
 
-Rollback reverses these steps if any operation fails.
+Rollback reverses these steps if any operation fails. `--fix --from/--to`
+runs steps 1, 3 and 4 with the same tracking and has its own `fix)` rollback
+branch, which never touches the project folder.
+
+## Nested History Folders
+
+- `find_child_history_folders` must run before step 3 renames the root, and
+  skips the old and new root names (`/w/proj -> /w/proj-v2` makes the new
+  root match the old root's `-*` pattern).
+- A folder is nested only if a session `cwd` or a `history.jsonl` project
+  lies strictly under the source path AND encodes to the folder's exact name.
+  Always try `history.jsonl` too: clamp never rewrites `cwd`, so after one
+  move it still holds the original path.
+- Paths that share an encoding (`my_app` -> `my-app`) rename nothing; never
+  merge a folder into itself.
+- Every merged entry, removed source directory, nested rename and root rename
+  is recorded (`MERGED_*`, `CHILD_FOLDERS_*`, `HISTORY_FOLDER_MOVED`) and
+  undone by `rollback_history_folders`.

@@ -973,12 +973,12 @@ test_move_nested_project_history() {
     local dest_abs="$TEST_DIR/dest-project"
 
     mkdir -p "$source_abs/webapp"
-    local child_encoded="${source_abs//\//-}-webapp"
+    local child_encoded="$(encode_path "$source_abs")-webapp"
     create_mock_history_folder "$child_encoded" "$source_abs/webapp"
 
     "$SCRIPT" "$source_abs" "$dest_abs" -f
 
-    local new_child_encoded="${dest_abs//\//-}-webapp"
+    local new_child_encoded="$(encode_path "$dest_abs")-webapp"
     assert_not_exists "$MOCK_CLAUDE_DIR/projects/$child_encoded" \
         "Old nested history folder should be gone" || return 1
     assert_dir_exists "$MOCK_CLAUDE_DIR/projects/$new_child_encoded" \
@@ -998,12 +998,12 @@ test_move_nested_worktree_history() {
 
     # Claude Code encodes /parent/.claude-worktrees/feature-x with the dot
     # collapsed to a dash, producing a double dash after the parent prefix
-    local wt_encoded="${source_abs//\//-}--claude-worktrees-feature-x"
+    local wt_encoded="$(encode_path "$source_abs")--claude-worktrees-feature-x"
     create_mock_history_folder "$wt_encoded" "$source_abs/.claude-worktrees/feature-x"
 
     "$SCRIPT" "$source_abs" "$dest_abs" -f
 
-    local new_wt_encoded="${dest_abs//\//-}--claude-worktrees-feature-x"
+    local new_wt_encoded="$(encode_path "$dest_abs")--claude-worktrees-feature-x"
     assert_not_exists "$MOCK_CLAUDE_DIR/projects/$wt_encoded" \
         "Old worktree history folder should be gone" || return 1
     assert_dir_exists "$MOCK_CLAUDE_DIR/projects/$new_wt_encoded" \
@@ -1020,7 +1020,7 @@ test_move_skips_lookalike_sibling() {
     # Sibling project whose encoded name shares the parent's encoded prefix
     # (-...-parent-api starts with -...-parent-) but is not a child
     mkdir -p "$TEST_DIR/parent-api"
-    local sibling_encoded="${TEST_DIR//\//-}-parent-api"
+    local sibling_encoded="$(encode_path "$TEST_DIR")-parent-api"
     create_mock_history_folder "$sibling_encoded" "$TEST_DIR/parent-api"
 
     "$SCRIPT" "$source_abs" "$dest_abs" -f
@@ -1037,7 +1037,7 @@ test_move_nested_dry_run() {
     local dest_abs="$TEST_DIR/dest-project"
 
     mkdir -p "$source_abs/webapp"
-    local child_encoded="${source_abs//\//-}-webapp"
+    local child_encoded="$(encode_path "$source_abs")-webapp"
     create_mock_history_folder "$child_encoded" "$source_abs/webapp"
 
     local output
@@ -1059,18 +1059,18 @@ test_fix_nested_project_history() {
     local new_abs="$TEST_DIR/new-location"
     mkdir -p "$new_abs/webapp"
 
-    local old_encoded="${old_abs//\//-}"
-    local old_child_encoded="${old_abs//\//-}-webapp"
+    local old_encoded="$(encode_path "$old_abs")"
+    local old_child_encoded="$(encode_path "$old_abs")-webapp"
     create_mock_history_folder "$old_encoded" "$old_abs"
     create_mock_history_folder "$old_child_encoded" "$old_abs/webapp"
 
     "$SCRIPT" --fix --from "$old_abs" --to "$new_abs" -f
 
-    assert_dir_exists "$MOCK_CLAUDE_DIR/projects/${new_abs//\//-}" \
+    assert_dir_exists "$MOCK_CLAUDE_DIR/projects/$(encode_path "$new_abs")" \
         "Main history folder should be renamed" || return 1
     assert_not_exists "$MOCK_CLAUDE_DIR/projects/$old_child_encoded" \
         "Old nested history folder should be gone" || return 1
-    assert_dir_exists "$MOCK_CLAUDE_DIR/projects/${new_abs//\//-}-webapp" \
+    assert_dir_exists "$MOCK_CLAUDE_DIR/projects/$(encode_path "$new_abs")-webapp" \
         "Nested history folder should be renamed by --fix" || return 1
     assert_contains "$MOCK_CLAUDE_DIR/history.jsonl" "$new_abs/webapp" \
         "Nested history entry should point to new path" || return 1
@@ -1087,7 +1087,7 @@ test_move_nested_multi_cwd_history() {
     local dest_abs="$TEST_DIR/dest-project"
 
     mkdir -p "$source_abs/webapp"
-    local child_encoded="${source_abs//\//-}-webapp"
+    local child_encoded="$(encode_path "$source_abs")-webapp"
     mkdir -p "$MOCK_CLAUDE_DIR/projects/$child_encoded"
     {
         echo "{\"type\":\"session\",\"cwd\":\"$TEST_DIR\",\"data\":\"resumed elsewhere\"}"
@@ -1097,7 +1097,7 @@ test_move_nested_multi_cwd_history() {
 
     "$SCRIPT" "$source_abs" "$dest_abs" -f
 
-    local new_child_encoded="${dest_abs//\//-}-webapp"
+    local new_child_encoded="$(encode_path "$dest_abs")-webapp"
     assert_not_exists "$MOCK_CLAUDE_DIR/projects/$child_encoded" \
         "Old nested history folder should be gone" || return 1
     assert_dir_exists "$MOCK_CLAUDE_DIR/projects/$new_child_encoded" \
@@ -1111,8 +1111,8 @@ test_move_merges_existing_history_folder() {
     create_mock_project "$TEST_DIR/parent"
     local source_abs="$TEST_DIR/parent"
     local dest_abs="$TEST_DIR/dest-project"
-    local old_encoded="${source_abs//\//-}"
-    local new_encoded="${dest_abs//\//-}"
+    local old_encoded="$(encode_path "$source_abs")"
+    local new_encoded="$(encode_path "$dest_abs")"
 
     mkdir -p "$MOCK_CLAUDE_DIR/projects/$new_encoded"
     echo '{"type":"session","data":"new"}' > "$MOCK_CLAUDE_DIR/projects/$new_encoded/session2.jsonl"
@@ -1136,8 +1136,8 @@ test_fix_merges_existing_history_folder() {
     local new_abs="$TEST_DIR/new-location"
     mkdir -p "$new_abs/webapp"
 
-    local old_encoded="${old_abs//\//-}"
-    local new_encoded="${new_abs//\//-}"
+    local old_encoded="$(encode_path "$old_abs")"
+    local new_encoded="$(encode_path "$new_abs")"
     create_mock_history_folder "$old_encoded" "$old_abs"
     create_mock_history_folder "${old_encoded}-webapp" "$old_abs/webapp"
 

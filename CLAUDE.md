@@ -26,7 +26,7 @@ Test locally by running with `--dry-run` flag:
 ## Key Implementation Details
 
 - Uses `set -euo pipefail` for strict error handling
-- Implements atomic rollback via EXIT trap if any step fails
+- Rolls back via an EXIT trap if any step fails: replays the mv journal in reverse and restores `history.jsonl` when a backup exists; failed undo steps are reported, not hidden
 - Handles macOS vs Linux `sed -i` differences
 - Path resolution works for both existing and non-existing destination paths
 - Must be compatible with bash 3.2 (macOS default), so no associative arrays
@@ -36,29 +36,59 @@ Test locally by running with `--dry-run` flag:
 ## Migration Sequence
 
 The script performs operations in this order (critical for rollback):
-1. Backup `history.jsonl`
+1. Backup `history.jsonl` (`create_backup`; appends `.1`, `.2`, ... when a
+   backup with the same timestamp exists)
 2. Move project folder
 3. Rename history folder in `~/.claude/projects/`, plus nested project
    folders (sub-projects, worktrees). If a destination folder already
    exists, merge into it (`merge_history_folder`, recursive for subfolders
    such as `memory/`; colliding files stay in the source with a warning)
-4. Update path references in `history.jsonl` (exact path plus `OLD/` prefix)
+4. Update path references in `history.jsonl` (`update_history_paths`:
+   exact path plus `OLD/` prefix)
+5. Commit (`commit_history_plan`): remove directories emptied by merges and
+   give staged folders that still hold colliding files their name back
 
-Rollback reverses these steps if any operation fails. `--fix --from/--to`
-runs steps 1, 3 and 4 with the same tracking and has its own `fix)` rollback
-branch, which never touches the project folder.
+Rollback (EXIT trap) restores `history.jsonl` from the backup, if one was
+made, and replays the journal in reverse. `--fix --from/--to` runs steps 1,
+3, 4 and 5 with the same journal and never touches the project folder.
+Automatic `--fix` commits each fix before the next, so rollback covers only
+the fix in progress.
 
-## Nested History Folders
+## History Folder Plan
 
-- `find_child_history_folders` must run before step 3 renames the root, and
-  skips the old and new root names (`/w/proj -> /w/proj-v2` makes the new
-  root match the old root's `-*` pattern).
+- `build_history_plan` lists every `(source, destination)` folder pair before
+  anything is changed (in `validate_move` for move, at the top of
+  `execute_fix_explicit` for fix). Previews and execution use the same plan.
+  `validate_history_plan` rejects symlinked, non-directory and aliased
+  (`-ef`) endpoints before any write.
+- The new root name is not skipped when scanning `<old>-*`: with
+  `proj -> proj-sub` the old `proj/sub` folder is the new root's name and
+  still has to move on to `proj-sub/sub`.
 - A folder is nested only if a session `cwd` or a `history.jsonl` project
   lies strictly under the source path AND encodes to the folder's exact name.
   Always try `history.jsonl` too: clamp never rewrites `cwd`, so after one
-  move it still holds the original path.
-- Paths that share an encoding (`my_app` -> `my-app`) rename nothing; never
+  move it still holds the original path. A cwd-only nested folder is
+  therefore not found by a second move (documented limitation).
+- If an evidence path outside both the old and the new path encodes to the
+  same folder name and is a live project (on disk or in `history.jsonl`),
+  the folder is shared: skip it with a warning. Stale outside cwd values of
+  paths that no longer exist do not compete.
+- Paths that share an encoding (`my_app` -> `my-app`) plan nothing; never
   merge a folder into itself.
-- Every merged entry, removed source directory, nested rename and root rename
-  is recorded (`MERGED_*`, `CHILD_FOLDERS_*`, `HISTORY_FOLDER_MOVED`) and
-  undone by `rollback_history_folders`.
+- `apply_history_plan`: when a source is another pair's destination, phase A
+  moves such sources to `.clamp-stage-$$-<i>` inside `$PROJECTS_DIR`, phase B
+  renames or merges every folder into its destination.
+
+## Rollback Journal
+
+- Every `mv` of a move or fix goes through `journal_mv`, which appends to
+  `RB_OP`/`RB_SRC`/`RB_DST` in execution order. `rollback_journal` replays
+  it from the last entry to the first.
+- Merges never `rmdir` mid-migration; emptied directories go to
+  `DEFERRED_RMDIRS` and are removed in `commit_history_plan`, so rollback
+  finds every original directory with its own mode.
+- A failed undo step (missing path, occupied original path, failed `mv`) is
+  logged and counted in `ROLLBACK_ERRORS`; cleanup then prints
+  `Rollback incomplete (N error(s))` instead of `Rollback complete`.
+- `sed` edits use `escape_sed_pattern` on the left side and
+  `escape_sed_replacement` (`\`, `&`, `|`) on the right side.

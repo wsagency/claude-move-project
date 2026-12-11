@@ -224,17 +224,35 @@ CLAUDE_CONFIG_DIR=~/custom-claude-config clamp ./my-project ~/new-location
 
 ### Migration Sequence
 
-1. Backup `history.jsonl`
+1. Backup `history.jsonl` (each backup gets a unique name, so several fixes
+   in the same second never overwrite an earlier backup)
 2. Move project folder to destination
 3. Rename history folder in `~/.claude/projects/`, including folders of
    nested projects (sub-projects and `.claude-worktrees` sessions). If a
    destination folder already exists, its contents are merged instead
 4. Update path references in `history.jsonl`, including nested paths
+5. Remove folders emptied by a merge
 
-If any step fails, all changes are automatically rolled back: merged files go
-back to their original folders, renamed folders get their old names back, and
-`history.jsonl` is restored from the backup. `--fix` rolls back the same way,
-but never touches the project folder itself.
+Every history folder migration is planned before anything changes. The plan
+is refused before any write when a history folder involved is a symlink, is
+not a directory, or is the same directory as its destination, so session
+files are never written through a link to somewhere else. When an old folder
+name equals another folder's new name (moving `proj` to `proj-sub` while
+`proj/sub` has its own history), those folders are first moved to temporary
+`.clamp-stage-*` names inside `~/.claude/projects/` and then to their final
+names.
+
+If any step fails, clamp undoes every recorded move in reverse order: merged
+files go back to their original folders, renamed and staged folders get their
+old names back, and the project folder returns to its source. Folders emptied
+by a merge are only removed after `history.jsonl` is updated, so a rollback
+finds them unchanged, with their original permissions. `history.jsonl` is
+restored only when a backup was made (not with `--no-backup`). If an undo
+step fails, clamp reports `Rollback incomplete (N error(s))` with the paths
+involved instead of `Rollback complete`. `--fix` rolls back the same way, but
+never touches the project folder itself. Automatic `--fix` applies one fix
+per broken project and commits each one before the next, so a failure only
+rolls back the fix in progress.
 
 ### Nested Projects
 
@@ -245,9 +263,20 @@ fix operations detect these nested folders and migrate them along with the
 parent. A folder counts as nested when a `cwd` recorded in its session files,
 or a project path in `history.jsonl`, lies inside the moved project and
 encodes to exactly that folder's name. Sibling projects that merely share a
-name prefix (like `my-project-api`) are left alone, and nested folders are
-still found on a second move even though their recorded `cwd` keeps the
-original path.
+name prefix (like `my-project-api`) are left alone.
+
+Limitations of the lossy folder names:
+
+- A folder name can belong to two projects at once: `my-project-api` and
+  `my-project/api` both encode to `...-my-project-api`. If the folder records
+  an outside project that still exists or is listed in `history.jsonl`, clamp
+  skips the folder with a warning; move it by hand if it belongs to the moved
+  project.
+- clamp does not rewrite the `cwd` inside session files. A nested folder with
+  a `history.jsonl` entry is found again on every later move. A nested folder
+  known only from its `cwd` is migrated by the first move, but a second move
+  cannot recognize it until Claude Code has been run in that subdirectory
+  again (which records the new `cwd`); move or fix it by hand until then.
 
 ### Existing Destination Folders
 
@@ -256,7 +285,9 @@ folder exists before the move. clamp then merges the old folder into it instead
 of nesting one inside the other. Subfolders present on both sides, such as
 `memory/`, are merged file by file. When a file exists on both sides the
 destination copy is kept, the old copy stays in the old folder, and clamp warns
-you; review that folder before running `--prune`.
+you; review that folder before running `--prune`. If the old folder had been
+staged because of an overlapping name, it returns to its old name, or to a
+`.clamp-conflict-*` folder when that name is taken, and clamp prints which.
 
 ### Fix Operation
 

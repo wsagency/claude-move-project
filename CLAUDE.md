@@ -26,7 +26,7 @@ Test locally by running with `--dry-run` flag:
 ## Key Implementation Details
 
 - Uses `set -euo pipefail` for strict error handling
-- Implements atomic rollback via EXIT trap if any step fails
+- Rolls back via an EXIT trap if any step fails: replays the mv journal in reverse and restores `history.jsonl` when a backup exists; failed undo steps are reported, not hidden
 - Handles macOS vs Linux `sed -i` differences
 - Path resolution works for both existing and non-existing destination paths
 - Must be compatible with bash 3.2 (macOS default), so no associative arrays
@@ -36,9 +36,82 @@ Test locally by running with `--dry-run` flag:
 ## Migration Sequence
 
 The script performs operations in this order (critical for rollback):
-1. Backup `history.jsonl`
-2. Move project folder
-3. Rename history folder in `~/.claude/projects/`
-4. Update path references in `history.jsonl`
+1. Backup `history.jsonl` (`create_backup`; appends `.1`, `.2`, ... when a
+   backup with the same timestamp exists)
+2. Create missing parents (`--parents`, `NEED_CREATE_PARENTS`), then move
+   the project folder
+3. Rename history folder in `~/.claude/projects/`, plus nested project
+   folders (sub-projects, worktrees). If a destination folder already
+   exists, merge into it (`merge_history_folder`, recursive for subfolders
+   such as `memory/`; colliding files stay in the source with a warning)
+4. Update path references in `history.jsonl` (`update_history_paths`:
+   exact path plus `OLD/` prefix)
+5. Commit (`commit_history_plan`): remove directories emptied by merges and
+   give staged folders that still hold colliding files their name back
 
-Rollback reverses these steps if any operation fails.
+Rollback (EXIT trap) restores `history.jsonl` from the backup, if one was
+made, and replays the journal in reverse. `--fix --from/--to` runs steps 1,
+3, 4 and 5 with the same journal and never touches the project folder.
+Automatic `--fix` commits each fix before the next, so rollback covers only
+the fix in progress.
+
+## History Folder Plan
+
+- `build_history_plan` lists every `(source, destination)` folder pair before
+  anything is changed (in `validate_move` for move, at the top of
+  `execute_fix_explicit` for fix). Previews and execution use the same plan;
+  automatic `--fix --dry-run` runs `execute_fix_explicit` for every single
+  match, so it shows the same plan. `validate_history_plan` refuses, before
+  any write, a plan with `PLAN_AMBIGUOUS` entries or with symlinked,
+  non-directory (a regular file at the old root path enters the plan) and
+  aliased (`-ef`) endpoints. `validate_move` never creates directories:
+  `--parents` only sets `NEED_CREATE_PARENTS` and `execute_move` runs
+  `mkdir -p` after validation and confirmation.
+- `plan_has_source` / `plan_has_destination` compare folders with
+  `same_history_folder`: equal names or existing names that are the same
+  directory (`-ef`, case-insensitive filesystems). `apply_history_plan`
+  decides which sources to stage before anything moves.
+- The new root name is not skipped when scanning `<old>-*`: with
+  `proj -> proj-sub` the old `proj/sub` folder is the new root's name and
+  still has to move on to `proj-sub/sub`. The new path competes only when a
+  `cwd` or index entry in that folder names it (bare existence on disk does
+  not): then the folder is shared with the destination and the plan is
+  refused (`PLAN_AMBIGUOUS`).
+- A folder is nested only if a session `cwd` or a `history.jsonl` project
+  lies strictly under the source path AND encodes to the folder's exact name.
+  Always try `history.jsonl` too: clamp never rewrites `cwd`, so after one
+  move it still holds the original path. A cwd-only nested folder is
+  therefore not found by a second move (documented limitation).
+- If an evidence path outside both the old and the new path encodes to the
+  same folder name and is a live project (on disk or in `history.jsonl`),
+  the folder is shared. If `history.jsonl` also lists the nested path under
+  the old path, the plan is refused (`PLAN_AMBIGUOUS`), since the index
+  rewrite would move that entry without its folder; otherwise the folder is
+  skipped with a warning. Stale outside cwd values of paths that no longer
+  exist do not compete.
+- Paths that share an encoding (`my_app` -> `my-app`) plan nothing and never
+  merge a folder into itself (though a symlink or non-directory at the old root
+  history path is still refused before writes).
+- `apply_history_plan`: when a source is another pair's destination, phase A
+  moves such sources to `.clamp-stage-$$-<i>` inside `$PROJECTS_DIR`, phase B
+  renames or merges every folder into its destination.
+
+## Rollback Journal
+
+- Every `mv` of a move or fix goes through `journal_mv`, which appends to
+  `RB_OP`/`RB_SRC`/`RB_DST` in execution order. `rollback_journal` replays
+  it from the last entry to the first.
+- Merges never `rmdir` mid-migration; emptied directories go to
+  `DEFERRED_RMDIRS` and are removed in `commit_history_plan`, so rollback
+  finds every original directory with its own mode.
+- A failed undo step (missing path, occupied original path, failed `mv`) is
+  logged and counted in `ROLLBACK_ERRORS`; cleanup then prints
+  `Rollback incomplete (N error(s))` instead of `Rollback complete`.
+- `history.jsonl` and session files hold JSON strings (`\\` and `\"`). Every
+  lookup or rewrite of a path uses `json_escape_string` first (then
+  `escape_sed_pattern` on the left side and `escape_sed_replacement` (`\`,
+  `&`, `|`) on the right side of `sed`, or `count_history_entries` for
+  `grep -F` counts). Values read back (`json_field_values`) go through
+  `json_unescape_stream` before they are compared with disk paths or
+  encoded. The escape helpers use `sed`, not `${var//}`, so bash 3.2 and 5.2
+  agree.

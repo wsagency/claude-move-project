@@ -224,12 +224,103 @@ CLAUDE_CONFIG_DIR=~/custom-claude-config clamp ./my-project ~/new-location
 
 ### Migration Sequence
 
-1. Backup `history.jsonl`
+1. Backup `history.jsonl` (each backup gets a unique name, so several fixes
+   in the same second never overwrite an earlier backup)
 2. Move project folder to destination
-3. Rename history folder in `~/.claude/projects/`
-4. Update path references in `history.jsonl`
+3. Rename history folder in `~/.claude/projects/`, including folders of
+   nested projects (sub-projects and `.claude-worktrees` sessions). If a
+   destination folder already exists, its contents are merged instead
+4. Update path references in `history.jsonl`, including nested paths
+5. Remove folders emptied by a merge
 
-If any step fails, all changes are automatically rolled back.
+Every history folder migration is planned before anything changes. The plan
+is refused before any write (nothing is moved, no backup is made) when:
+
+- a history folder involved is a symlink or not a directory (a regular file at
+  the old history path counts too), so session files are never written
+  through a link to somewhere else;
+- a source folder is the same directory as its destination;
+- a shared folder cannot be split safely (see Nested Projects below).
+
+With `--parents`, missing parent directories of the destination are created
+only after the plan has passed these checks and the move is confirmed, so a
+refused move leaves no new directories behind.
+
+When an old folder name equals another folder's new name (moving `proj` to
+`proj-sub` while `proj/sub` has its own history), those folders are first
+moved to temporary `.clamp-stage-*` names inside `~/.claude/projects/` and
+then to their final names. This also covers names that differ only in case
+on a case-insensitive filesystem (macOS by default): moving `proj` to
+`proj-V2` while both `proj/sub` and `proj/v2/sub` have histories makes
+`proj-V2/sub` and `proj/v2/sub` one folder, and clamp stages `proj/v2/sub`
+instead of merging the two histories.
+
+Paths are matched in `history.jsonl` and session files the way Claude Code
+writes them, as JSON strings, so backslashes and quotes in folder names are
+handled.
+
+If any step fails, clamp undoes every recorded move in reverse order: merged
+files go back to their original folders, renamed and staged folders get their
+old names back, and the project folder returns to its source. Folders emptied
+by a merge are only removed after `history.jsonl` is updated, so a rollback
+finds them unchanged, with their original permissions. `history.jsonl` is
+restored only when a backup was made (not with `--no-backup`). If an undo
+step fails, clamp reports `Rollback incomplete (N error(s))` with the paths
+involved instead of `Rollback complete`. `--fix` rolls back the same way, but
+never touches the project folder itself. Automatic `--fix` applies one fix
+per broken project and commits each one before the next, so a failure only
+rolls back the fix in progress.
+
+### Nested Projects
+
+Claude Code treats every working directory as its own project. If you ran
+sessions from a subdirectory (for example `my-project/webapp`), those sessions
+live in a separate encoded folder in `~/.claude/projects/`. Both the move and
+fix operations detect these nested folders and migrate them along with the
+parent. A folder counts as nested when a `cwd` recorded in its session files,
+or a project path in `history.jsonl`, lies inside the moved project and
+encodes to exactly that folder's name. Sibling projects that merely share a
+name prefix (like `my-project-api`) are left alone.
+
+Limitations of the lossy folder names:
+
+- A folder name can belong to two projects at once: `my-project-api` and
+  `my-project/api` both encode to `...-my-project-api`. When a session `cwd`
+  or `history.jsonl` in that folder also records an outside project that is
+  live (it exists on disk or is listed in `history.jsonl`):
+  - if `history.jsonl` does not list the nested path (`my-project/api`), clamp
+    skips the folder with a warning and has no nested index entry to rewrite;
+    move it by hand if it belongs to the moved project;
+  - if `history.jsonl` also lists the nested path (`my-project/api`), clamp
+    refuses the whole move or fix before any change, because rewriting that
+    entry while the folder stays behind would break it. Separate the sessions
+    by hand first.
+- The same applies to the destination. With `--fix --from proj --to proj-sub`
+  the old `proj/sub` folder has the new root's name (or matches it on a
+  case-insensitive filesystem). That the new path exists on disk is expected
+  and does not block the fix. But if a session `cwd` or an index entry in
+  that folder already names `proj-sub` (or a case variant of it on a
+  case-insensitive filesystem), the folder holds sessions of both projects and
+  clamp refuses the fix before any change.
+- clamp does not rewrite the `cwd` inside session files. A nested folder with
+  a current `history.jsonl` entry is found again on every later move, even
+  though its `cwd` still names an older path; such a stale `cwd` of a path
+  that no longer exists never counts as a competing owner. A nested folder
+  known only from its `cwd` (no index entry at any point) is migrated by the
+  first move, but a second move cannot recognize it until Claude Code has been
+  run in that subdirectory again (which records the new `cwd`); move or fix it
+  by hand until then.
+
+### Existing Destination Folders
+
+If Claude Code was already opened at the new location, the destination history
+folder exists before the move. clamp then merges the old folder into it instead
+of nesting one inside the other. Subfolders present on both sides, such as
+`memory/`, are merged file by file. When a file exists on both sides the
+destination copy is kept, the old copy stays in the old folder, and clamp warns
+you; review that folder before running `--prune`. If the old folder had been
+staged because of an overlapping name, it returns to its old name, or to a
+`.clamp-conflict-*` folder when that name is taken, and clamp prints which.
 
 ### Fix Operation
 
@@ -245,6 +336,12 @@ clamp --fix ~/new/location/my-project
 # Explicit: specify both old and new paths
 clamp --fix --from ~/old/path --to ~/new/path
 ```
+
+`--fix --dry-run` changes nothing and prints the full history plan for each
+fix it can resolve to a single match (root and nested folders, merges,
+staging). In automatic mode, broken entries with several possible matches
+are only listed. If any planned fix would be refused, the dry run says why
+and exits with status 1.
 
 ### Archive Format (.claudepack)
 
@@ -286,7 +383,9 @@ The test suite covers:
 - `--parents` flag
 - `--verify` (healthy and broken states)
 - `--info` output
-- `--fix` (explicit paths, auto-detect, nothing broken)
+- `--fix` (explicit paths, auto-detect, nothing broken, rollback)
+- Nested project histories (sub-projects, worktrees, repeated moves, look-alike siblings)
+- Merging into an existing destination history folder, including `memory/`
 - `--prune` (orphaned folders, nothing to prune, dry-run)
 
 Continuous integration runs the suite on Ubuntu and macOS, plus `shellcheck`, on every push and pull request (`.github/workflows/ci.yml`). The macOS job matters because it runs bash 3.2, the oldest version clamp supports.

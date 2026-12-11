@@ -1280,13 +1280,19 @@ for line in sys.stdin:
 # been renamed or merged. Unlike chmod 444 it also fails when run as root.
 make_failing_sed() {
     local bin="$TEST_DIR/failbin"
+    local fail_file="${1:-}" needle="${2:-}" transcript="${3:-}"
     local real_sed
     real_sed=$(command -v sed)
     mkdir -p "$bin"
     cat > "$bin/sed" <<WRAPPER
 #!/bin/sh
+for last do :; done
 for arg in "\$@"; do
-    if [ "\$arg" = "-i" ]; then
+    if [ "\$arg" = "-i" ] && { [ -z '$fail_file' ] || [ "\$last" = '$fail_file' ]; }; then
+        if [ -n '$transcript' ] && grep -qF -- '$needle' '$transcript'; then
+            echo "sed: transcript rewritten before forced index failure" >&2
+            printf '%s\n' 'partial index write' > "\$last"
+        fi
         echo "sed: forced failure for rollback test" >&2
         exit 1
     fi
@@ -1311,9 +1317,7 @@ assert_same_snapshot() {
 }
 
 test_move_twice_keeps_nested_history() {
-    # clamp never rewrites the cwd recorded in session files, so after the
-    # first move the nested folder still records the original path. The
-    # second move must still recognize it (via history.jsonl).
+    # Move the nested folder twice and verify the index follows both moves.
     create_mock_project "$TEST_DIR/a"
     mkdir -p "$TEST_DIR/a/sub"
     local a_enc b_enc c_enc
@@ -1337,7 +1341,7 @@ test_move_twice_keeps_nested_history() {
 }
 
 test_fix_nested_with_stale_cwd() {
-    # State after an earlier clamp move /a -> /b followed by a manual
+    # State after a move /a -> /b with an older clamp followed by a manual
     # mv /b -> /c: folders are named after /b, cwd values still say /a
     local a_abs="$TEST_DIR/a" b_abs="$TEST_DIR/b" c_abs="$TEST_DIR/c"
     mkdir -p "$c_abs/sub"
@@ -1767,6 +1771,7 @@ test_fix_rollback_reports_incomplete() {
     new_enc="$(encode_path "$new_abs")"
     mkdir -p "$new_abs"
     create_mock_history_folder "$old_enc" "$old_abs"
+    printf '%s\n' '{"data":"untouched"}' > "$MOCK_CLAUDE_DIR/projects/$old_enc/session1.jsonl"
     mkdir -p "$MOCK_CLAUDE_DIR/projects/$new_enc"
     echo '{"type":"session","data":"new"}' > "$MOCK_CLAUDE_DIR/projects/$new_enc/session2.jsonl"
 
@@ -1775,8 +1780,9 @@ test_fix_rollback_reports_incomplete() {
     mkdir -p "$bin"
     cat > "$bin/sed" <<WRAPPER
 #!/bin/sh
+for last do :; done
 for arg in "\$@"; do
-    if [ "\$arg" = "-i" ]; then
+    if [ "\$arg" = "-i" ] && [ "\$last" = "$MOCK_CLAUDE_DIR/history.jsonl" ]; then
         rm -f "$MOCK_CLAUDE_DIR/projects/$new_enc/session1.jsonl"
         exit 1
     fi
@@ -2559,7 +2565,12 @@ test_win_move_basic() {
     assert_contains "$MOCK_CLAUDE_DIR/history.jsonl" "$dest_hist" \
         "History should contain new path" || return 1
 
-
+    # Session JSONL's embedded path reference should be updated too.
+    local jsonl="$MOCK_CLAUDE_DIR/projects/$dest_encoded/session1.jsonl"
+    assert_contains "$jsonl" "$dest_hist" \
+        "Session JSONL should contain new path" || return 1
+    assert_not_contains "$jsonl" "$source_hist" \
+        "Session JSONL should not contain old path" || return 1
 }
 
 test_win_fix_explicit() {
@@ -2590,7 +2601,9 @@ test_win_fix_explicit() {
     assert_contains "$MOCK_CLAUDE_DIR/history.jsonl" "$new_hist" || return 1
     assert_not_contains "$MOCK_CLAUDE_DIR/history.jsonl" "$old_hist" || return 1
 
-
+    local jsonl="$MOCK_CLAUDE_DIR/projects/$new_encoded/session1.jsonl"
+    assert_contains "$jsonl" "$new_hist" \
+        "Session JSONL should contain new path" || return 1
 }
 
 test_win_fix_auto_find_no_posix_leak() {
@@ -2710,7 +2723,8 @@ test_win_move_nested_history() {
     assert_not_exists "$MOCK_CLAUDE_DIR/projects/$old_nested" || return 1
     assert_contains "$MOCK_CLAUDE_DIR/history.jsonl" "\"project\":\"$new_hist\"" || return 1
     assert_valid_jsonl "$MOCK_CLAUDE_DIR/history.jsonl" || return 1
-    assert_exists "$MOCK_CLAUDE_DIR/projects/$new_nested/session1.jsonl"
+    assert_contains "$MOCK_CLAUDE_DIR/projects/$new_nested/session1.jsonl" "\"cwd\":\"$new_hist\"" || return 1
+    assert_valid_jsonl "$MOCK_CLAUDE_DIR/projects/$new_nested/session1.jsonl"
 }
 
 test_win_fix_nested_history() {
@@ -2743,6 +2757,209 @@ test_fix_auto_reads_piped_answers() {
     assert_output_has "$output" 'Fixed 1 of 2 broken reference(s).' 'Each candidate must consume one answer' || return 1
     assert_contains "$MOCK_CLAUDE_DIR/history.jsonl" "$TEST_DIR/old/a-project" || return 1
     assert_contains "$MOCK_CLAUDE_DIR/history.jsonl" "$TEST_DIR/new/b-project"
+}
+
+# Produce a transcript with lookalikes, escaped quotes, and a memory path.
+transcript_fixture() {
+    local path="$1" prior="$2" encoded="$3" prior_encoded="$4"
+    printf '{"cwd":"%s","file_path":"%s/file","hyphen":"%s-other","long":"%slication","prefix":"/other%s","memory":"/config/projects/%s/memory","encodedText":"%s","memorySibling":"/config/projects/%s-other/memory","quoted":"say \\"%s\\""}\n' \
+        "$(json_esc "$path")" "$(json_esc "$path")" "$(json_esc "$prior")" "$(json_esc "$prior")" \
+        "$(json_esc "$prior")" "$encoded" "$prior_encoded" "$prior_encoded" "$(json_esc "$path")"
+}
+
+run_anchored_transcript_test() {
+    local operation="$1"
+    local old="$TEST_DIR/app" new="$TEST_DIR/new & [v2]" old_encoded new_encoded old_session new_session output
+    create_mock_project "$old"
+    old_encoded=$(encode_path "$old")
+    new_encoded=$(encode_path "$new")
+    old_session="$MOCK_CLAUDE_DIR/projects/$old_encoded"
+    new_session="$MOCK_CLAUDE_DIR/projects/$new_encoded"
+    transcript_fixture "$old" "$old" "$old_encoded" "$old_encoded" > "$old_session/session1.jsonl"
+    touch -t 200001010000 "$old_session/session1.jsonl"
+    cp -p "$old_session/session1.jsonl" "$TEST_DIR/original.jsonl"
+    printf '{"lookalike":"%s-other"}\n' "$old" > "$old_session/lookalike.jsonl"
+    touch -t 200001010000 "$old_session/lookalike.jsonl"
+    touch -t 200001020000 "$TEST_DIR/mtime-probe"
+
+    local args
+    case "$operation" in
+        move) args=("$old" "$new") ;;
+        fix)
+            mv "$old" "$new" || return 1
+            args=(--fix --from "$old" --to "$new")
+            ;;
+        unpack)
+            "$SCRIPT" --pack "$old" "$TEST_DIR/app.claudepack" -f || return 1
+            args=(--unpack "$TEST_DIR/app.claudepack" "$new")
+            ;;
+    esac
+    output=$("$SCRIPT" "${args[@]}" --dry-run) || return 1
+    cmp "$TEST_DIR/original.jsonl" "$old_session/session1.jsonl" || return 1
+    "$SCRIPT" "${args[@]}" -f || return 1
+    transcript_fixture "$new" "$old" "$new_encoded" "$old_encoded" > "$TEST_DIR/expected.jsonl"
+    assert_valid_jsonl "$new_session/session1.jsonl" || return 1
+    diff -u "$TEST_DIR/expected.jsonl" "$new_session/session1.jsonl" || return 1
+    assert_output_has "$output" 'Session transcript paths will be updated' 'Dry run must mention transcript updates' || return 1
+    if [[ "$operation" != unpack && "$new_session/lookalike.jsonl" -nt "$TEST_DIR/mtime-probe" ]]; then
+        echo '  Assertion failed: a transcript without any matching path was edited'
+        return 1
+    fi
+}
+
+test_move_anchors_transcript_paths() { run_anchored_transcript_test move; }
+test_fix_anchors_transcript_paths() { run_anchored_transcript_test fix; }
+test_unpack_anchors_transcript_paths() { run_anchored_transcript_test unpack; }
+
+test_move_rewrites_nested_transcripts() {
+    local old="$TEST_DIR/app" new="$TEST_DIR/new" old_enc new_enc nested
+    mkdir -p "$old/sub"
+    old_enc=$(encode_path "$old/sub")
+    new_enc=$(encode_path "$new/sub")
+    # cwd-only nested folder, including its own encoded memory path.
+    add_session "$old_enc" "$old/sub" nested.jsonl
+    printf '{"memory":"/config/projects/%s/memory"}\n' "$old_enc" >> "$MOCK_CLAUDE_DIR/projects/$old_enc/nested.jsonl"
+    "$SCRIPT" "$old" "$new" -f || return 1
+    nested="$MOCK_CLAUDE_DIR/projects/$new_enc/nested.jsonl"
+    assert_contains "$nested" "\"cwd\":\"$new/sub\"" || return 1
+    assert_contains "$nested" "/projects/$new_enc/memory" || return 1
+    assert_valid_jsonl "$nested" || return 1
+    "$SCRIPT" "$new" "$TEST_DIR/final" -f || return 1
+    nested="$MOCK_CLAUDE_DIR/projects/$(encode_path "$TEST_DIR/final/sub")/nested.jsonl"
+    assert_contains "$nested" "\"cwd\":\"$TEST_DIR/final/sub\"" || return 1
+    assert_valid_jsonl "$nested"
+}
+
+run_transcript_rollback_test() {
+    local operation="$1"
+    local old="$TEST_DIR/src" new="$TEST_DIR/dest" old_encoded new_encoded before before_project failbin output
+    mkdir -p "$old/sub"
+    old_encoded=$(encode_path "$old")
+    new_encoded=$(encode_path "$new")
+    add_session "$old_encoded" "$old" root.jsonl
+    add_session "$(encode_path "$old/sub")" "$old/sub" nested.jsonl
+    add_session "$new_encoded" "$old" existing.jsonl
+    index_project "$old"
+    index_project "$old/sub"
+
+    local args project
+    if [[ "$operation" == move ]]; then
+        args=("$old" "$new")
+        project="$old"
+    else
+        mv "$old" "$new"
+        args=(--fix --from "$old" --to "$new")
+        project="$new"
+    fi
+    before=$(snapshot_tree "$MOCK_CLAUDE_DIR/projects")
+    before_project=$(snapshot_tree "$project")
+    cp "$MOCK_CLAUDE_DIR/history.jsonl" "$TEST_DIR/index-before"
+    failbin=$(make_failing_sed "$MOCK_CLAUDE_DIR/history.jsonl" \
+        "\"cwd\":\"$new\"" "$MOCK_CLAUDE_DIR/projects/$new_encoded/root.jsonl")
+    if output=$(PATH="$failbin:$PATH" "$SCRIPT" "${args[@]}" -f 2>&1); then
+        echo '  Assertion failed: operation should fail after editing transcripts'
+        return 1
+    fi
+    assert_output_has "$output" 'sed: transcript rewritten before forced index failure' \
+        'Failure injection must observe the rewritten transcript' || return 1
+    assert_output_has "$output" 'Rollback complete' 'Rollback must finish' || return 1
+    assert_same_snapshot "$before" "$(snapshot_tree "$MOCK_CLAUDE_DIR/projects")" \
+        "Transcript bytes, names and modes must be restored" || return 1
+    assert_same_snapshot "$before_project" "$(snapshot_tree "$project")" \
+        "Project must be restored to its original state" || return 1
+    cmp "$TEST_DIR/index-before" "$MOCK_CLAUDE_DIR/history.jsonl" || return 1
+    if [[ "$operation" == move ]]; then
+        assert_not_exists "$new"
+    fi
+}
+
+test_move_rolls_back_transcript_edits() { run_transcript_rollback_test move; }
+test_fix_rolls_back_transcript_edits() { run_transcript_rollback_test fix; }
+
+test_fix_reports_partial_transcript_restore() {
+    local old="$TEST_DIR/src" new="$TEST_DIR/dest" old_encoded new_encoded failbin output real_cp
+    mkdir -p "$new"
+    old_encoded=$(encode_path "$old")
+    new_encoded=$(encode_path "$new")
+    add_session "$old_encoded" "$old" good.jsonl
+    add_session "$old_encoded" "$old" blocked.jsonl
+    index_project "$old"
+
+    failbin=$(make_failing_sed "$MOCK_CLAUDE_DIR/history.jsonl")
+    real_cp=$(command -v cp)
+    cat > "$failbin/cp" <<WRAPPER
+#!/bin/sh
+case "\${2:-}" in
+    */originals/*/blocked.jsonl) exit 1 ;;
+esac
+exec "$real_cp" "\$@"
+WRAPPER
+    chmod +x "$failbin/cp"
+
+    if output=$(TMPDIR="$TEST_DIR" PATH="$failbin:$PATH" "$SCRIPT" --fix --from "$old" --to "$new" -f 2>&1); then
+        echo '  Assertion failed: index update should fail'
+        return 1
+    fi
+    assert_output_has "$output" 'Rollback: could not restore session transcript' \
+        'Failed transcript restore must be reported' || return 1
+    assert_output_has "$output" 'Rollback incomplete (1 error(s))' \
+        'Failed transcript restore must be counted' || return 1
+    assert_contains "$MOCK_CLAUDE_DIR/projects/$old_encoded/good.jsonl" "\"cwd\":\"$old\"" || return 1
+    local backup_dir result=0
+    backup_dir=$(printf '%s\n' "$output" | sed -n 's/^.*Kept transcript backups at: //p')
+    assert_dir_exists "$backup_dir" || return 1
+    assert_contains "$backup_dir/originals/$new_encoded/blocked.jsonl" "\"cwd\":\"$old\"" || result=1
+    rm -rf "$backup_dir"
+    return "$result"
+}
+
+test_win_pack_unpack_transcript_forms() {
+    create_mock_windows_project "$TEST_DIR/src" || return 1
+    PATH_ENCODING=windows
+    local old new old_enc new_enc transcript
+    old=$(get_absolute_path "$TEST_DIR/src")
+    new=$(get_absolute_path "$TEST_DIR/dst")
+    old_enc=$(encode_path "$old")
+    new_enc=$(encode_path "$new")
+    transcript="$MOCK_CLAUDE_DIR/projects/$old_enc/session1.jsonl"
+    local native_path native_sibling native_memory forward_path
+    native_path=$(to_history_form "$old/child")
+    native_sibling=$(to_history_form "$old-other/child")
+    native_memory=$(to_history_form "C:/claude/projects/$old_enc/memory")
+    forward_path=$(json_esc "$old/child")
+    printf '{"native":"%s","forward":"%s","sibling":"%s","memory":"%s"}\n' \
+        "$native_path" "$forward_path" "$native_sibling" "$native_memory" >> "$transcript"
+
+    "$SCRIPT" --encoding windows --pack "$old" "$TEST_DIR/test.claudepack" -f || return 1
+    : > "$MOCK_CLAUDE_DIR/history.jsonl"
+    "$SCRIPT" --encoding windows --unpack "$TEST_DIR/test.claudepack" "$new" -f || return 1
+
+    transcript="$MOCK_CLAUDE_DIR/projects/$new_enc/session1.jsonl"
+    assert_contains "$transcript" "\"native\":\"$(to_history_form "$new/child")\"" || return 1
+    assert_contains "$transcript" "\"forward\":\"$(json_esc "$new/child")\"" || return 1
+    assert_contains "$transcript" "\"sibling\":\"$native_sibling\"" || return 1
+    assert_contains "$transcript" "\"memory\":\"$(to_history_form "C:/claude/projects/$new_enc/memory")\"" || return 1
+    assert_contains "$MOCK_CLAUDE_DIR/history.jsonl" "\"project\":\"$(to_history_form "$new")\"" || return 1
+    assert_valid_jsonl "$MOCK_CLAUDE_DIR/history.jsonl" || return 1
+    assert_valid_jsonl "$transcript"
+}
+
+test_move_rewrites_overlapping_memory_paths_once() {
+    local old="$TEST_DIR/app" new="$TEST_DIR/app-sub" root_enc child_enc new_child_enc
+    mkdir -p "$old/sub"
+    root_enc=$(encode_path "$old")
+    child_enc=$(encode_path "$old/sub")
+    new_child_enc=$(encode_path "$new/sub")
+    add_session "$root_enc" "$old" root.jsonl
+    add_session "$child_enc" "$old/sub" child.jsonl
+    printf '{"root":"/config/projects/%s/memory","child":"/config/projects/%s/memory"}\n' \
+        "$root_enc" "$child_enc" >> "$MOCK_CLAUDE_DIR/projects/$root_enc/root.jsonl"
+
+    "$SCRIPT" "$old" "$new" -f || return 1
+    local transcript="$MOCK_CLAUDE_DIR/projects/$child_enc/root.jsonl"
+    assert_contains "$transcript" "\"root\":\"/config/projects/$child_enc/memory\"" || return 1
+    assert_contains "$transcript" "\"child\":\"/config/projects/$new_child_enc/memory\"" || return 1
+    assert_valid_jsonl "$transcript"
 }
 
 # ============================================================================
@@ -2894,6 +3111,15 @@ main() {
         test_fix_auto_reads_piped_answers
         test_win_move_nested_history
         test_win_fix_nested_history
+        test_move_anchors_transcript_paths
+        test_fix_anchors_transcript_paths
+        test_unpack_anchors_transcript_paths
+        test_move_rewrites_nested_transcripts
+        test_move_rolls_back_transcript_edits
+        test_fix_rolls_back_transcript_edits
+        test_win_pack_unpack_transcript_forms
+        test_move_rewrites_overlapping_memory_paths_once
+        test_fix_reports_partial_transcript_restore
     )
 
     # Run specific test or all tests

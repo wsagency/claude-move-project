@@ -38,6 +38,8 @@ RB_OP=()
 RB_SRC=()
 RB_DST=()
 ROLLBACK_ERRORS=0
+TRANSCRIPT_BACKUP_DIR=""
+TRANSCRIPT_BACKUPS=()
 # Source directories emptied by a merge, deepest first. They are removed
 # only once the migration is committed, so a rollback finds every original
 # directory (with its own mode) still in place.
@@ -391,6 +393,123 @@ update_history_paths() {
     sed_in_place "$file" \
         -e "s|\"project\":\"$old_pattern\"|\"project\":\"$new_replacement\"|g" \
         -e "s|\"project\":\"${old_pattern}$prefix_pattern|\"project\":\"${new_replacement}$prefix_replacement|g"
+}
+
+# Stage a replacement in two passes so overlapping old/new paths and
+# encoded folder names are each rewritten exactly once.
+add_transcript_edit() {
+    local id="$1" old="$2" new="$3" prefix="${4:-}"
+    local marker="$5" left pattern replacement right suffix token
+    [[ "$old" != "$new" ]] || return 0
+    if [[ -n "$prefix" ]]; then
+        left=$(escape_sed_pattern "$prefix")
+    else
+        left='[^A-Za-z0-9_./-]'
+    fi
+    pattern=$(escape_sed_pattern "$old")
+    replacement=$(escape_sed_replacement "$new")
+    token="$marker$id;"
+    printf '%s\n' "$prefix$old" >> "$TRANSCRIPT_BACKUP_DIR/needles"
+    for suffix in '\\' / '"'; do
+        right=$(escape_sed_pattern "$suffix")
+        printf 's|\\(%s\\)%s\\(%s\\)|\\1%s\\2|g\n' "$left" "$pattern" "$right" "$token" \
+            >> "$TRANSCRIPT_BACKUP_DIR/match.sed"
+    done
+    # Paths may also appear inside quotes embedded in a JSON string.
+    if [[ -z "$prefix" ]]; then
+        right=$(escape_sed_pattern '\"')
+        printf 's|\\(%s\\)%s\\(%s\\)|\\1%s\\2|g\n' "$left" "$pattern" "$right" "$token" \
+            >> "$TRANSCRIPT_BACKUP_DIR/match.sed"
+    fi
+    printf 's|%s|%s|g\n' "$(escape_sed_pattern "$token")" "$replacement" \
+        >> "$TRANSCRIPT_BACKUP_DIR/replace.sed"
+}
+
+add_transcript_memory_edits() {
+    local id="$1" old="$2" new="$3" marker="$4"
+    add_transcript_edit "$id-slash" "$old" "$new" /projects/ "$marker"
+    add_transcript_edit "$id-backslash" "$old" "$new" '\\projects\\' "$marker"
+}
+
+transcript_targets_exist() {
+    [[ "$1" != "$2" ]] && {
+        [[ ${#PLAN_DST[@]} -gt 0 ]] || [[ -d "$PROJECTS_DIR/$3" && ! -L "$PROJECTS_DIR/$3" ]]
+    }
+}
+
+# The plan has already been applied, so walk its destination folders.
+# A root whose encoding stayed the same can still contain stale paths.
+rewrite_paths_in_session_jsonls() {
+    local old="$1" new="$2"
+    transcript_targets_exist "$old" "$new" "$NEW_ENCODED" || return 0
+
+    local folders=()
+    local i folder file relative backup marker changed rc
+    for ((i = 0; i < ${#PLAN_DST[@]}; i++)); do
+        folders+=("$PROJECTS_DIR/${PLAN_DST[$i]}")
+    done
+    if ! plan_has_destination "$NEW_ENCODED" && [[ -d "$PROJECTS_DIR/$NEW_ENCODED" && ! -L "$PROJECTS_DIR/$NEW_ENCODED" ]]; then
+        folders+=("$PROJECTS_DIR/$NEW_ENCODED")
+    fi
+
+    TRANSCRIPT_BACKUP_DIR=$(mktemp -d)
+    marker="__clamp_${TRANSCRIPT_BACKUP_DIR##*/}_"
+    find "${folders[@]}" -type f -name '*.jsonl' -print0 > "$TRANSCRIPT_BACKUP_DIR/files"
+
+    add_transcript_edit path "$(to_history_form "$old")" "$(to_history_form "$new")" "" "$marker"
+    if [[ "$PATH_ENCODING" == windows ]]; then
+        add_transcript_edit forward "$(json_escape_string "$old")" "$(json_escape_string "$new")" "" "$marker"
+    fi
+    add_transcript_memory_edits root "$OLD_ENCODED" "$NEW_ENCODED" "$marker"
+    for ((i = 0; i < ${#PLAN_SRC[@]}; i++)); do
+        if [[ "${PLAN_KIND[$i]}" == nested ]]; then
+            add_transcript_memory_edits "nested-$i" "${PLAN_SRC[$i]}" "${PLAN_DST[$i]}" "$marker"
+        fi
+    done
+
+    while IFS= read -r -d '' file; do
+        if grep -qF -f "$TRANSCRIPT_BACKUP_DIR/needles" -- "$file"; then
+            changed=$(sed -n -f "$TRANSCRIPT_BACKUP_DIR/match.sed" \
+                -e 't changed' -e 'b' -e ':changed' -e 's/.*/yes/' -e 'p' -e 'q' "$file")
+            [[ -n "$changed" ]] || continue
+        else
+            rc=$?
+            [[ "$rc" -eq 1 ]] || return "$rc"
+            continue
+        fi
+        if grep -qF -- "$marker" "$file"; then
+            log_error "Transcript contains the temporary replacement marker: $file"
+            return 1
+        fi
+
+        relative="${file#"$PROJECTS_DIR"/}"
+        backup="$TRANSCRIPT_BACKUP_DIR/originals/$relative"
+        mkdir -p "$(dirname "$backup")"
+        cp -p "$file" "$backup"
+        TRANSCRIPT_BACKUPS+=("$relative")
+        log_verbose "Updating session transcript: $file"
+        sed_in_place "$file" -f "$TRANSCRIPT_BACKUP_DIR/match.sed" -f "$TRANSCRIPT_BACKUP_DIR/replace.sed"
+    done < "$TRANSCRIPT_BACKUP_DIR/files"
+}
+
+restore_transcript_backups() {
+    local i relative target
+    for ((i = ${#TRANSCRIPT_BACKUPS[@]} - 1; i >= 0; i--)); do
+        relative="${TRANSCRIPT_BACKUPS[$i]}"
+        target="$PROJECTS_DIR/$relative"
+        if ! cp -p "$TRANSCRIPT_BACKUP_DIR/originals/$relative" "$target"; then
+            log_error "Rollback: could not restore session transcript $target"
+            ROLLBACK_ERRORS=$((ROLLBACK_ERRORS + 1))
+        fi
+    done
+}
+
+discard_transcript_backups() {
+    if [[ -n "$TRANSCRIPT_BACKUP_DIR" ]]; then
+        rm -rf "$TRANSCRIPT_BACKUP_DIR" || log_warn "Could not remove transcript backups: $TRANSCRIPT_BACKUP_DIR"
+        TRANSCRIPT_BACKUP_DIR=""
+        TRANSCRIPT_BACKUPS=()
+    fi
 }
 
 # Copy history.jsonl to a backup file and remember it for rollback. The
@@ -824,6 +943,7 @@ commit_history_plan() {
     BACKUP_FILE=""
     PROJECT_FOLDER_MOVED=false
     HISTORY_FOLDER_MOVED=false
+    discard_transcript_backups
 
     for ((i = 0; i < ${#DEFERRED_RMDIRS[@]}; i++)); do
         rmdir "${DEFERRED_RMDIRS[$i]}" 2>/dev/null || true
@@ -887,6 +1007,7 @@ rollback_journal() {
 # Rollback on failure
 cleanup() {
     local exit_code=$?
+    local keep_transcript_backups=false
 
     # Always clean up temp directory if it exists
     if [[ -n "$TEMP_DIR" && -d "$TEMP_DIR" ]]; then
@@ -896,7 +1017,7 @@ cleanup() {
 
     # Only perform rollback if an operation actually started modifying state
     local has_state_to_rollback=false
-    if [[ -n "$BACKUP_FILE" || "$PROJECT_FOLDER_MOVED" == true || "$HISTORY_FOLDER_MOVED" == true || "$HISTORY_MODIFIED" == true || ${#RB_OP[@]} -gt 0 ]]; then
+    if [[ -n "$BACKUP_FILE" || "$PROJECT_FOLDER_MOVED" == true || "$HISTORY_FOLDER_MOVED" == true || "$HISTORY_MODIFIED" == true || ${#RB_OP[@]} -gt 0 || ${#TRANSCRIPT_BACKUPS[@]} -gt 0 ]]; then
         has_state_to_rollback=true
     fi
 
@@ -917,6 +1038,12 @@ cleanup() {
 
         case "$OPERATION" in
             move|fix)
+                local before_restore=$ROLLBACK_ERRORS
+                restore_transcript_backups
+                if [[ $ROLLBACK_ERRORS -gt $before_restore ]]; then
+                    keep_transcript_backups=true
+                    log_warn "Kept transcript backups at: $TRANSCRIPT_BACKUP_DIR"
+                fi
                 # Every history folder change and, for move, the project
                 # folder move are in the journal. Fix never moved the project.
                 rollback_journal
@@ -942,6 +1069,9 @@ cleanup() {
         else
             log_error "Rollback incomplete ($ROLLBACK_ERRORS error(s))"
         fi
+    fi
+    if [[ "$keep_transcript_backups" == false ]]; then
+        discard_transcript_backups
     fi
 }
 
@@ -1546,6 +1676,11 @@ show_preview_move() {
         echo ""
     fi
 
+    if [[ ${#PLAN_DST[@]} -gt 0 || -d "$PROJECTS_DIR/$NEW_ENCODED" ]]; then
+        echo "Session transcript paths will be updated where references match."
+        echo ""
+    fi
+
     # Count history.jsonl entries
     if [[ -f "$HISTORY_FILE" ]]; then
         local entry_count nested_entry_count
@@ -1712,6 +1847,11 @@ show_preview_unpack() {
     echo "  $PROJECTS_DIR/$NEW_ENCODED/"
     echo ""
 
+    if [[ -n "$original_path" && "$original_path" != "$DEST_ABS" ]]; then
+        echo "Session transcript paths will be updated where references match."
+        echo ""
+    fi
+
     if [[ "$BACKUP" == true && -f "$HISTORY_FILE" ]]; then
         echo "Backup will be created at:"
         echo "  $HISTORY_FILE.backup.$(date +%Y%m%d-%H%M%S)"
@@ -1817,14 +1957,17 @@ execute_move() {
         apply_history_plan
     fi
 
-    # Step 4: Update history.jsonl (exact path plus nested paths)
+    # Step 4: Rewrite path references in session transcripts.
+    rewrite_paths_in_session_jsonls "$SOURCE_ABS" "$DEST_ABS"
+
+    # Step 5: Update history.jsonl (exact path plus nested paths)
     if [[ -f "$HISTORY_FILE" ]]; then
         log_info "Updating history index..."
         update_history_paths "$SOURCE_ABS" "$DEST_ABS"
         log_success "Updated history index"
     fi
 
-    # Step 5: Commit (remove folders emptied by merges)
+    # Step 6: Commit (remove folders emptied by merges)
     commit_history_plan
 
     echo ""
@@ -1998,22 +2141,11 @@ execute_unpack() {
 
         log_info "Copying session folder..."
         mkdir -p "$PROJECTS_DIR/$NEW_ENCODED"
-        cp -R "$TEMP_DIR/sessions/." "$PROJECTS_DIR/$NEW_ENCODED/"
         HISTORY_FOLDER_MOVED=true
+        cp -R "$TEMP_DIR/sessions/." "$PROJECTS_DIR/$NEW_ENCODED/"
 
-        # Rewrite paths in session JSONL files
-        if [[ -n "$original_path" && "$original_path" != "$DEST_ABS" ]]; then
-            log_info "Rewriting paths in session files..."
-            local old_pattern new_replacement
-            old_pattern=$(escape_sed_pattern "$(json_escape_string "$original_path")")
-            new_replacement=$(escape_sed_replacement "$(json_escape_string "$DEST_ABS")")
-
-            # Find and update all JSONL files
-            find "$PROJECTS_DIR/$NEW_ENCODED" -name "*.jsonl" -type f | while read -r jsonl_file; do
-                log_verbose "Updating: $jsonl_file"
-                sed_in_place "$jsonl_file" "s|$old_pattern|$new_replacement|g"
-            done
-            log_success "Rewrote paths in session files"
+        if [[ -n "$original_path" ]]; then
+            rewrite_paths_in_session_jsonls "$original_path" "$DEST_ABS"
         fi
         log_success "Copied session folder"
     fi
@@ -2604,6 +2736,11 @@ execute_fix_explicit() {
         echo "      are moved through a temporary staging name inside $PROJECTS_DIR"
     fi
 
+    if transcript_targets_exist "$old_path" "$new_path" "$new_encoded"; then
+        echo "Session transcript paths will be updated where references match."
+        changes=1
+    fi
+
     # Check history entries (exact path plus nested paths)
     local entry_count=0 nested_entry_count=0
     if [[ -f "$HISTORY_FILE" ]]; then
@@ -2662,6 +2799,8 @@ execute_fix_explicit() {
     if [[ ${#PLAN_SRC[@]} -gt 0 ]]; then
         apply_history_plan
     fi
+
+    rewrite_paths_in_session_jsonls "$old_path" "$new_path"
 
     # Update history.jsonl (exact path plus nested paths)
     if [[ -f "$HISTORY_FILE" && $((entry_count + nested_entry_count)) -gt 0 ]]; then

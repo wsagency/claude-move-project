@@ -1189,12 +1189,17 @@ add_session() {
     local cwd="$2"
     local file="$3"
     mkdir -p "$MOCK_CLAUDE_DIR/projects/$encoded"
-    echo "{\"type\":\"session\",\"cwd\":\"$cwd\",\"data\":\"$file\"}" > "$MOCK_CLAUDE_DIR/projects/$encoded/$file"
+    echo "{\"type\":\"session\",\"cwd\":\"$(json_esc "$cwd")\",\"data\":\"$file\"}" > "$MOCK_CLAUDE_DIR/projects/$encoded/$file"
+}
+
+# Serialize a string as the inside of a JSON string literal (\ and ")
+json_esc() {
+    printf '%s\n' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
 }
 
 # Add a project entry to history.jsonl
 index_project() {
-    echo "{\"project\":\"$1\",\"session\":\"s\"}" >> "$MOCK_CLAUDE_DIR/history.jsonl"
+    echo "{\"project\":\"$(json_esc "$1")\",\"session\":\"s\"}" >> "$MOCK_CLAUDE_DIR/history.jsonl"
 }
 
 # Assert that no staging or conflict folder is left in the projects dir
@@ -1622,7 +1627,7 @@ setup_child_overlaps_child() {
 }
 
 assert_child_overlaps_child_migrated() {
-    local new="$TEST_DIR/proj-v2"
+    local new="${1:-$TEST_DIR/proj-v2}"
     local p="$MOCK_CLAUDE_DIR/projects"
     assert_exists "$p/$(encode_path "$new")/root.jsonl" "Root session should be at the new root" || return 1
     assert_exists "$p/$(encode_path "$new/sub")/sub.jsonl" "proj/sub session should follow its project" || return 1
@@ -1918,6 +1923,284 @@ WRAPPER
 }
 
 # ============================================================================
+# BACKSLASHES, CASE ALIASES, SHARED OWNERS, PARENTS, AUTO DRY RUN, NON-DIRS
+# ============================================================================
+
+# Names with a literal backslash (plus sed and glob specials). The JSON
+# index stores each backslash doubled; the folder names encode it as "-".
+BS_SRC_NAME='old & \q | [v2]'
+BS_DEST_NAME='new & \q | [v3]'
+BS_SUB='sub\1'
+
+setup_backslash_source() {
+    local src="$TEST_DIR/$BS_SRC_NAME"
+    mkdir -p "$src/$BS_SUB"
+    add_session "$(encode_path "$src")" "$src" root.jsonl
+    add_session "$(encode_path "$src/$BS_SUB")" "$src/$BS_SUB" sub.jsonl
+    index_project "$src"
+    index_project "$src/$BS_SUB"
+}
+
+# Assert that a file holds one valid JSON document (skipped without python3)
+assert_valid_json() {
+    local file="$1"
+    if ! command -v python3 >/dev/null 2>&1; then
+        return 0
+    fi
+    if ! python3 -c 'import json,sys; json.load(sys.stdin)' < "$file"; then
+        echo "  Assertion failed: $file is not valid JSON"
+        sed 's/^/    /' "$file"
+        return 1
+    fi
+}
+
+assert_backslash_migrated() {
+    local old="$TEST_DIR/$BS_SRC_NAME"
+    local new="$TEST_DIR/$BS_DEST_NAME"
+    local p="$MOCK_CLAUDE_DIR/projects"
+    local expected
+    expected=$(printf '%s\n%s' \
+        "{\"project\":\"$(json_esc "$new")\",\"session\":\"s\"}" \
+        "{\"project\":\"$(json_esc "$new/$BS_SUB")\",\"session\":\"s\"}")
+    if [[ "$(cat "$MOCK_CLAUDE_DIR/history.jsonl")" != "$expected" ]]; then
+        echo "  Assertion failed: history.jsonl should hold exactly the JSON-escaped new paths"
+        diff <(printf '%s\n' "$expected") "$MOCK_CLAUDE_DIR/history.jsonl" | sed 's/^/    /'
+        return 1
+    fi
+    assert_valid_jsonl "$MOCK_CLAUDE_DIR/history.jsonl" || return 1
+    assert_exists "$p/$(encode_path "$new")/root.jsonl" "Root session should be at the new root" || return 1
+    assert_exists "$p/$(encode_path "$new/$BS_SUB")/sub.jsonl" "Nested session should follow the project" || return 1
+    assert_not_exists "$p/$(encode_path "$old")" "Old root folder should be gone" || return 1
+    assert_not_exists "$p/$(encode_path "$old/$BS_SUB")" "Old nested folder should be gone" || return 1
+    assert_no_staging_left || return 1
+
+    "$SCRIPT" --list --json > "$TEST_DIR/list.json"
+    assert_valid_json "$TEST_DIR/list.json" || return 1
+}
+
+# Assert that command output contains a fixed string
+assert_output_has() {
+    local output="$1"
+    local needle="$2"
+    local msg="$3"
+    if ! printf '%s\n' "$output" | grep -qF -- "$needle"; then
+        echo "  Assertion failed: $msg"
+        printf '%s\n' "$output" | sed 's/^/    /'
+        return 1
+    fi
+}
+
+test_move_backslash_paths() {
+    setup_backslash_source
+    local output
+    output=$("$SCRIPT" "$TEST_DIR/$BS_SRC_NAME" "$TEST_DIR/$BS_DEST_NAME" --dry-run 2>&1)
+    assert_output_has "$output" "Entries to update: 1 reference(s)" \
+        "Preview should count the JSON-escaped root entry" || return 1
+    assert_output_has "$output" "Nested entries to update: 1 reference(s)" \
+        "Preview should count the JSON-escaped nested entry" || return 1
+    assert_output_has "$output" "$(encode_path "$TEST_DIR/$BS_DEST_NAME/$BS_SUB")/" \
+        "Preview should list the nested folder" || return 1
+
+    "$SCRIPT" "$TEST_DIR/$BS_SRC_NAME" "$TEST_DIR/$BS_DEST_NAME" -f
+    assert_dir_exists "$TEST_DIR/$BS_DEST_NAME/$BS_SUB" "Project should be moved" || return 1
+    assert_backslash_migrated
+}
+
+test_fix_backslash_paths() {
+    setup_backslash_source
+    mv "$TEST_DIR/$BS_SRC_NAME" "$TEST_DIR/$BS_DEST_NAME"
+    local output
+    output=$("$SCRIPT" --fix --from "$TEST_DIR/$BS_SRC_NAME" --to "$TEST_DIR/$BS_DEST_NAME" -f 2>&1)
+    assert_output_has "$output" "Nested history entries to update: 1" \
+        "Fix should count the JSON-escaped nested entry" || return 1
+    assert_backslash_migrated
+}
+
+test_pack_unpack_backslash_paths() {
+    local src="$TEST_DIR/$BS_SRC_NAME"
+    local new="$TEST_DIR/$BS_DEST_NAME"
+    mkdir -p "$src"
+    add_session "$(encode_path "$src")" "$src" root.jsonl
+    index_project "$src"
+
+    "$SCRIPT" --pack "$src" "$TEST_DIR/bs.claudepack" -f
+    : > "$MOCK_CLAUDE_DIR/history.jsonl"
+    "$SCRIPT" --unpack "$TEST_DIR/bs.claudepack" "$new" -f
+
+    local expected="{\"project\":\"$(json_esc "$new")\",\"session\":\"s\"}"
+    if [[ "$(cat "$MOCK_CLAUDE_DIR/history.jsonl")" != "$expected" ]]; then
+        echo "  Assertion failed: unpack should append the JSON-escaped new path"
+        diff <(printf '%s\n' "$expected") "$MOCK_CLAUDE_DIR/history.jsonl" | sed 's/^/    /'
+        return 1
+    fi
+    assert_valid_jsonl "$MOCK_CLAUDE_DIR/history.jsonl" || return 1
+    assert_contains "$MOCK_CLAUDE_DIR/projects/$(encode_path "$new")/root.jsonl" \
+        "\"cwd\":\"$(json_esc "$new")\"" "Session cwd should be rewritten to the new path" || return 1
+    assert_valid_jsonl "$MOCK_CLAUDE_DIR/projects/$(encode_path "$new")/root.jsonl" || return 1
+}
+
+# Succeed on a case-insensitive filesystem (macOS APFS default)
+fs_is_case_insensitive() {
+    local probe="$TEST_DIR/CaSeProbe" result=1
+    mkdir -p "$probe"
+    if [[ -d "$TEST_DIR/caseprobe" ]]; then
+        result=0
+    fi
+    rmdir "$probe"
+    return $result
+}
+
+test_move_case_alias_child_overlaps_child() {
+    # proj -> proj-V2: proj/sub moves to the name proj-V2/sub, which on a
+    # case-insensitive filesystem is the folder of proj/v2/sub
+    if ! fs_is_case_insensitive; then
+        log_skip "Filesystem is case-sensitive, skipping"
+        return 0
+    fi
+    setup_child_overlaps_child
+    local before output
+    before=$(snapshot_tree "$MOCK_CLAUDE_DIR")
+    output=$("$SCRIPT" "$TEST_DIR/proj" "$TEST_DIR/proj-V2" --dry-run 2>&1)
+    if printf '%s\n' "$output" | grep -q "will be merged"; then
+        echo "  Assertion failed: preview must not report a merge into a moving folder"
+        printf '%s\n' "$output" | sed 's/^/    /'
+        return 1
+    fi
+    assert_output_has "$output" "temporary staging name" \
+        "Preview should report staging for the aliased folder" || return 1
+    assert_same_snapshot "$before" "$(snapshot_tree "$MOCK_CLAUDE_DIR")" \
+        "Dry run must not change anything" || return 1
+
+    "$SCRIPT" "$TEST_DIR/proj" "$TEST_DIR/proj-V2" -f
+    assert_child_overlaps_child_migrated "$TEST_DIR/proj-V2"
+}
+
+test_fix_case_alias_child_overlaps_child() {
+    if ! fs_is_case_insensitive; then
+        log_skip "Filesystem is case-sensitive, skipping"
+        return 0
+    fi
+    setup_child_overlaps_child
+    mv "$TEST_DIR/proj" "$TEST_DIR/proj-V2"
+    "$SCRIPT" --fix --from "$TEST_DIR/proj" --to "$TEST_DIR/proj-V2" -f
+    assert_child_overlaps_child_migrated "$TEST_DIR/proj-V2"
+}
+
+# Run a command that must fail before any write: the whole Claude config
+# dir and the given project paths must be unchanged afterwards
+assert_refused_before_writes() {
+    local msg="$1"
+    shift
+    local before after output
+    before=$(snapshot_tree "$MOCK_CLAUDE_DIR"; snapshot_tree "$TEST_DIR/work")
+    if output=$("$@" 2>&1); then
+        echo "  Assertion failed: $msg (exit 0)"
+        printf '%s\n' "$output" | sed 's/^/    /'
+        return 1
+    fi
+    after=$(snapshot_tree "$MOCK_CLAUDE_DIR"; snapshot_tree "$TEST_DIR/work")
+    assert_same_snapshot "$before" "$after" "$msg: nothing may change" || return 1
+}
+
+test_fix_refuses_new_root_session_in_shared_folder() {
+    # After a manual mv proj -> proj-sub, Claude was opened in proj-sub: the
+    # shared folder now holds the old proj/sub session and a genuine
+    # proj-sub session that the index points to. Moving the folder to
+    # proj-sub/sub would take the new root's session with it.
+    local w="$TEST_DIR/work"
+    mkdir -p "$w/proj/sub"
+    add_session "$(encode_path "$w/proj")" "$w/proj" root.jsonl
+    add_session "$(encode_path "$w/proj/sub")" "$w/proj/sub" sub.jsonl
+    index_project "$w/proj"
+    index_project "$w/proj/sub"
+    mv "$w/proj" "$w/proj-sub"
+    add_session "$(encode_path "$w/proj-sub")" "$w/proj-sub" newroot.jsonl
+    index_project "$w/proj-sub"
+
+    assert_refused_before_writes "fix must refuse a folder shared with the new root" \
+        "$SCRIPT" --fix --from "$w/proj" --to "$w/proj-sub" -f
+}
+
+# proj-api (a live sibling) and proj/api share a folder, and the index
+# lists both: rewriting proj/api in the index while leaving the folder
+# behind would break it, so the whole migration is refused
+setup_indexed_shared_child() {
+    local w="$TEST_DIR/work"
+    mkdir -p "$w/proj/api" "$w/proj-api"
+    add_session "$(encode_path "$w/proj")" "$w/proj" root.jsonl
+    add_session "$(encode_path "$w/proj-api")" "$w/proj-api" sibling.jsonl
+    echo "{\"type\":\"session\",\"cwd\":\"$w/proj/api\"}" > "$MOCK_CLAUDE_DIR/projects/$(encode_path "$w/proj-api")/child.jsonl"
+    index_project "$w/proj"
+    index_project "$w/proj-api"
+    index_project "$w/proj/api"
+}
+
+test_move_refuses_indexed_child_in_shared_folder() {
+    setup_indexed_shared_child
+    assert_refused_before_writes "move must refuse an indexed child in a shared folder" \
+        "$SCRIPT" "$TEST_DIR/work/proj" "$TEST_DIR/work/other" -f
+}
+
+test_fix_refuses_indexed_child_in_shared_folder() {
+    setup_indexed_shared_child
+    mv "$TEST_DIR/work/proj" "$TEST_DIR/work/other"
+    assert_refused_before_writes "fix must refuse an indexed child in a shared folder" \
+        "$SCRIPT" --fix --from "$TEST_DIR/work/proj" --to "$TEST_DIR/work/other" -f
+}
+
+test_parents_not_created_when_plan_refused() {
+    create_mock_project "$TEST_DIR/proj"
+    local dest="$TEST_DIR/new-parent/deep/dest"
+    setup_symlinked_destination "$TEST_DIR/proj" "$dest"
+
+    if "$SCRIPT" -p "$TEST_DIR/proj" "$dest" -f; then
+        echo "  Assertion failed: move should refuse a symlinked history folder"
+        return 1
+    fi
+    assert_not_exists "$TEST_DIR/new-parent" "Parent directories must not be created before validation" || return 1
+    assert_dir_exists "$TEST_DIR/proj" "Project must not be moved" || return 1
+    assert_symlink_rejected "$TEST_DIR/proj"
+}
+
+test_fix_auto_dry_run_shows_nested_plan() {
+    local old="$TEST_DIR/gone/proj"
+    local new="$TEST_DIR/found/proj"
+    mkdir -p "$new/sub"
+    add_session "$(encode_path "$old")" "$old" root.jsonl
+    add_session "$(encode_path "$old/sub")" "$old/sub" sub.jsonl
+    add_session "$(encode_path "$new/sub")" "$new/sub" existing.jsonl
+    index_project "$old"
+    index_project "$old/sub"
+    index_project "$new/sub"
+
+    local before output
+    before=$(snapshot_tree "$TEST_DIR")
+    output=$("$SCRIPT" --fix --dry-run -f 2>&1)
+    assert_output_has "$output" "$(encode_path "$old/sub")/" \
+        "Automatic dry run should list the nested folder" || return 1
+    assert_output_has "$output" "$(encode_path "$new/sub")/ (exists, contents will be merged)" \
+        "Automatic dry run should show the nested merge" || return 1
+    assert_same_snapshot "$before" "$(snapshot_tree "$TEST_DIR")" \
+        "Automatic dry run must not change anything" || return 1
+}
+
+test_move_refuses_regular_file_history() {
+    mkdir -p "$TEST_DIR/work/proj"
+    echo "not a folder" > "$MOCK_CLAUDE_DIR/projects/$(encode_path "$TEST_DIR/work/proj")"
+    index_project "$TEST_DIR/work/proj"
+    assert_refused_before_writes "move must refuse a regular file at the old history path" \
+        "$SCRIPT" "$TEST_DIR/work/proj" "$TEST_DIR/work/dest" -f
+}
+
+test_fix_refuses_regular_file_history() {
+    mkdir -p "$TEST_DIR/work/dest"
+    echo "not a folder" > "$MOCK_CLAUDE_DIR/projects/$(encode_path "$TEST_DIR/work/proj")"
+    index_project "$TEST_DIR/work/proj"
+    assert_refused_before_writes "fix must refuse a regular file at the old history path" \
+        "$SCRIPT" --fix --from "$TEST_DIR/work/proj" --to "$TEST_DIR/work/dest" -f
+}
+
+# ============================================================================
 # MAIN
 # ============================================================================
 
@@ -2013,6 +2296,19 @@ main() {
         test_fix_rejects_symlinked_destination
         test_move_rejects_symlinked_destination
         test_fix_auto_unique_backups
+        # backslashes, case aliases, shared owners, parents, dry run, non-dirs
+        test_move_backslash_paths
+        test_fix_backslash_paths
+        test_pack_unpack_backslash_paths
+        test_move_case_alias_child_overlaps_child
+        test_fix_case_alias_child_overlaps_child
+        test_fix_refuses_new_root_session_in_shared_folder
+        test_move_refuses_indexed_child_in_shared_folder
+        test_fix_refuses_indexed_child_in_shared_folder
+        test_parents_not_created_when_plan_refused
+        test_fix_auto_dry_run_shows_nested_plan
+        test_move_refuses_regular_file_history
+        test_fix_refuses_regular_file_history
     )
 
     # Run specific test or all tests

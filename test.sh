@@ -2695,6 +2695,38 @@ test_win_custom_config_dir() {
     assert_eq "$(cat "$default_dir/history.jsonl")" ""
 }
 
+test_win_move_nested_history() {
+    create_mock_windows_project "$TEST_DIR/src" || return 1
+    create_mock_windows_project "$TEST_DIR/src/sub" || return 1
+    PATH_ENCODING=windows
+    local dest old_nested new_nested new_hist output
+    dest=$(get_absolute_path "$TEST_DIR/dest") || return 1
+    old_nested=$(encode_path "$(get_absolute_path "$TEST_DIR/src/sub")")
+    new_nested=$(encode_path "$dest/sub")
+    new_hist=$(to_history_form "$dest/sub")
+    output=$("$SCRIPT" --encoding windows "$TEST_DIR/src" "$dest" --dry-run) || return 1
+    assert_output_has "$output" 'Nested entries to update: 1' 'Preview must count the nested Windows entry' || return 1
+    "$SCRIPT" --encoding windows "$TEST_DIR/src" "$dest" -f || return 1
+    assert_not_exists "$MOCK_CLAUDE_DIR/projects/$old_nested" || return 1
+    assert_contains "$MOCK_CLAUDE_DIR/history.jsonl" "\"project\":\"$new_hist\"" || return 1
+    assert_valid_jsonl "$MOCK_CLAUDE_DIR/history.jsonl" || return 1
+    assert_exists "$MOCK_CLAUDE_DIR/projects/$new_nested/session1.jsonl"
+}
+
+test_win_fix_nested_history() {
+    create_mock_windows_project "$TEST_DIR/src" || return 1
+    create_mock_windows_project "$TEST_DIR/src/sub" || return 1
+    mv "$TEST_DIR/src" "$TEST_DIR/dest" || return 1
+    PATH_ENCODING=windows
+    local old dest output
+    old=$(to_history_form "$(get_absolute_path "$TEST_DIR/src")")
+    dest=$(get_absolute_path "$TEST_DIR/dest")
+    output=$("$SCRIPT" --encoding windows --fix --from "$(printf '%s\n' "$old" | sed 's/\\\\/\\/g')" --to "$dest" -f) || return 1
+    assert_output_has "$output" 'Nested history entries to update: 1' 'Fix must count Windows nested entries' || return 1
+    assert_contains "$MOCK_CLAUDE_DIR/history.jsonl" "$(to_history_form "$dest/sub")" || return 1
+    assert_exists "$MOCK_CLAUDE_DIR/projects/$(encode_path "$dest/sub")/session1.jsonl"
+}
+
 test_move_reads_piped_confirmation() {
     create_mock_project "$TEST_DIR/src"
     echo y | "$SCRIPT" "$TEST_DIR/src" "$TEST_DIR/dst" || return 1
@@ -2860,6 +2892,8 @@ main() {
         test_win_custom_config_dir
         test_move_reads_piped_confirmation
         test_fix_auto_reads_piped_answers
+        test_win_move_nested_history
+        test_win_fix_nested_history
     )
 
     # Run specific test or all tests

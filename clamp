@@ -379,14 +379,18 @@ sed_in_place() {
 update_history_paths() {
     local old_path="$1"
     local new_path="$2"
-    local old_pattern new_replacement
+    local file="${3:-$HISTORY_FILE}"
+    local old_pattern new_replacement separator prefix_pattern prefix_replacement
     old_pattern=$(escape_sed_pattern "$(to_history_form "$old_path")")
     new_replacement=$(escape_sed_replacement "$(to_history_form "$new_path")")
+    separator=$(to_history_form /)
+    prefix_pattern=$(escape_sed_pattern "$separator")
+    prefix_replacement=$(escape_sed_replacement "$separator")
     log_verbose "Escaped source for sed: $old_pattern"
     log_verbose "Escaped destination for sed: $new_replacement"
-    sed_in_place "$HISTORY_FILE" \
+    sed_in_place "$file" \
         -e "s|\"project\":\"$old_pattern\"|\"project\":\"$new_replacement\"|g" \
-        -e "s|\"project\":\"$old_pattern/|\"project\":\"$new_replacement/|g"
+        -e "s|\"project\":\"${old_pattern}$prefix_pattern|\"project\":\"${new_replacement}$prefix_replacement|g"
 }
 
 # Copy history.jsonl to a backup file and remember it for rollback. The
@@ -424,7 +428,7 @@ folder_cwds() {
             continue
         fi
         json_field_values cwd < "$f"
-    done | json_unescape_stream | sort -u
+    done | from_history_form | sort -u
 }
 
 # Check whether an encoded history folder belongs to a project nested inside
@@ -467,7 +471,7 @@ same_history_folder() {
 path_is_or_under() {
     local p="$1" root="$2"
     [[ -n "$root" ]] || return 1
-    if [[ "$p" == "$root" || "$p" == "$root"/* ]]; then
+    if [[ "$p" == "$root" || "$p" == "${root%/}"/* ]]; then
         return 0
     fi
     if [[ -e "$root" ]]; then
@@ -2018,12 +2022,9 @@ execute_unpack() {
     if [[ -f "$TEMP_DIR/history-entries.jsonl" ]] && [[ -s "$TEMP_DIR/history-entries.jsonl" ]]; then
         log_info "Appending history entries..."
 
-        # Rewrite paths in history entries before appending
+        # Rewrite project keys in the extracted history index before appending.
         if [[ -n "$original_path" && "$original_path" != "$DEST_ABS" ]]; then
-            local old_pattern new_replacement
-            old_pattern=$(escape_sed_pattern "$(json_escape_string "$original_path")")
-            new_replacement=$(escape_sed_replacement "$(json_escape_string "$DEST_ABS")")
-            sed_in_place "$TEMP_DIR/history-entries.jsonl" "s|$old_pattern|$new_replacement|g"
+            update_history_paths "$original_path" "$DEST_ABS" "$TEMP_DIR/history-entries.jsonl"
         fi
 
         # Append to history file
@@ -2091,7 +2092,7 @@ count_history_entries() {
     local needle
     needle="\"project\":\"$(to_history_form "$path")"
     if [[ "$mode" == nested ]]; then
-        needle="$needle/"
+        needle="$needle$(to_history_form /)"
     else
         needle="$needle\""
     fi

@@ -260,16 +260,27 @@ encode_path() {
     echo "${path//[^ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789]/-}"
 }
 
+# MSYS mount aliases such as /tmp need the same drive path as Claude Code.
+filesystem_pwd() {
+    if [[ "$PATH_ENCODING" == windows && ( "$OSTYPE" == msys* || "$OSTYPE" == cygwin* ) ]]; then
+        cygpath -am "$PWD"
+    else
+        pwd
+    fi
+}
+
 # Resolve the shell filesystem path (macOS, Linux and Git Bash).
 # Recursively resolves paths even when destination doesn't exist
 resolve_absolute_path() {
     local path="$1"
     if [[ -d "$path" ]]; then
-        (cd "$path" && pwd)
+        (cd "$path" && filesystem_pwd)
     elif [[ -f "$path" ]]; then
         local dir
         dir=$(path_dirname "$path")
-        echo "$(cd "$dir" && pwd)/$(basename "$path")"
+        local resolved_dir
+        resolved_dir=$(cd "$dir" && filesystem_pwd)
+        printf '%s/%s\n' "${resolved_dir%/}" "$(basename "$path")"
     else
         # Path doesn't exist yet, resolve via parent and normalize . / ..
         local parent base resolved_parent candidate
@@ -280,7 +291,7 @@ resolve_absolute_path() {
             return
         fi
         if [[ -d "$parent" ]]; then
-            resolved_parent=$(cd "$parent" && pwd)
+            resolved_parent=$(cd "$parent" && filesystem_pwd)
         else
             resolved_parent=$(resolve_absolute_path "$parent")
         fi
@@ -298,7 +309,7 @@ resolve_absolute_path() {
             candidate="$resolved_parent/$base"
         fi
         if [[ -d "$candidate" ]]; then
-            (cd "$candidate" && pwd)
+            (cd "$candidate" && filesystem_pwd)
         else
             echo "$candidate"
         fi
@@ -1231,6 +1242,13 @@ parse_args() {
                 ;;
         esac
     done
+
+    if [[ "$PATH_ENCODING" == windows ]]; then
+        ARG1=$(windows_path "${ARG1:-}")
+        ARG2=$(windows_path "${ARG2:-}")
+        FIX_FROM=$(windows_path "$FIX_FROM")
+        FIX_TO=$(windows_path "$FIX_TO")
+    fi
 
     # Handle --here mode: convert to a move operation
     if [[ "$HERE_MODE" == true ]]; then
@@ -3088,11 +3106,6 @@ main() {
         CLAUDE_DIR=$(get_absolute_path "$(windows_path "$CLAUDE_DIR")")
         PROJECTS_DIR="$CLAUDE_DIR/projects"
         HISTORY_FILE="$CLAUDE_DIR/history.jsonl"
-        SOURCE=$(windows_path "${SOURCE:-}")
-        DESTINATION=$(windows_path "${DESTINATION:-}")
-        FIX_FROM=$(windows_path "$FIX_FROM")
-        FIX_TO=$(windows_path "$FIX_TO")
-        ARCHIVE_PATH=$(windows_path "$ARCHIVE_PATH")
     fi
     validate
     show_preview

@@ -2913,6 +2913,37 @@ WRAPPER
     return "$result"
 }
 
+test_win_here_with_backslash_argument() {
+    create_mock_windows_project "$TEST_DIR/old/app" || return 1
+    mkdir -p "$TEST_DIR/current"
+    cd "$TEST_DIR/current" || return 1
+    PATH_ENCODING=windows
+    local source_native
+    source_native=$(to_history_form "$(get_absolute_path "$TEST_DIR/old/app")" | sed 's/\\\\/\\/g')
+    "$SCRIPT" --encoding windows --here "$source_native" -f || return 1
+    assert_dir_exists "$TEST_DIR/current/app"
+}
+
+test_win_info_remove_and_prune() {
+    create_mock_windows_project "$TEST_DIR/src" || return 1
+    local output
+    output=$("$SCRIPT" --encoding windows --info "$TEST_DIR/src") || return 1
+    assert_output_has "$output" "History entries: 1" 'Info must count the Windows history entry' || return 1
+
+    mkdir -p "$MOCK_CLAUDE_DIR/projects/orphan"
+    "$SCRIPT" --encoding windows --prune -f || return 1
+    assert_not_exists "$MOCK_CLAUDE_DIR/projects/orphan" || return 1
+
+    PATH_ENCODING=windows
+    local encoded
+    encoded=$(encode_path "$(get_absolute_path "$TEST_DIR/src")")
+    assert_exists "$MOCK_CLAUDE_DIR/projects/$encoded/session1.jsonl" || return 1
+    "$SCRIPT" --encoding windows --remove "$TEST_DIR/src" -f || return 1
+    assert_not_exists "$TEST_DIR/src" || return 1
+    assert_not_exists "$MOCK_CLAUDE_DIR/projects/$encoded" || return 1
+    assert_eq "$(cat "$MOCK_CLAUDE_DIR/history.jsonl")" ""
+}
+
 test_win_pack_unpack_transcript_forms() {
     create_mock_windows_project "$TEST_DIR/src" || return 1
     PATH_ENCODING=windows
@@ -3120,6 +3151,8 @@ main() {
         test_win_pack_unpack_transcript_forms
         test_move_rewrites_overlapping_memory_paths_once
         test_fix_reports_partial_transcript_restore
+        test_win_here_with_backslash_argument
+        test_win_info_remove_and_prune
     )
 
     # Run specific test or all tests

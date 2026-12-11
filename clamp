@@ -31,15 +31,26 @@ NC='\033[0m' # No Color
 BACKUP_FILE=""
 PROJECT_FOLDER_MOVED=false
 HISTORY_FOLDER_MOVED=false
-# Nested history folders renamed during a move, tracked for rollback
-# (parallel arrays, bash 3.2 has no associative arrays)
-CHILD_FOLDERS_OLD=()
-CHILD_FOLDERS_NEW=()
-# Entries moved between history folders during a merge, tracked for rollback
-MERGED_SRC=()
-MERGED_DST=()
-# Source directories removed after being emptied by a merge
-MERGED_RMDIRS=()
+# Rollback journal: every mv made by a move or fix, in execution order
+# (parallel arrays, bash 3.2 has no associative arrays). Rollback replays
+# it newest first, so each entry is found exactly where it was put.
+RB_OP=()
+RB_SRC=()
+RB_DST=()
+ROLLBACK_ERRORS=0
+# Source directories emptied by a merge, deepest first. They are removed
+# only once the migration is committed, so a rollback finds every original
+# directory (with its own mode) still in place.
+DEFERRED_RMDIRS=()
+# Planned history folder migrations, folder names inside $PROJECTS_DIR.
+# PLAN_KIND is "root" or "nested"; PLAN_CUR is where each source currently
+# is while the plan is applied (its own name or a staging name).
+PLAN_SRC=()
+PLAN_DST=()
+PLAN_KIND=()
+PLAN_CUR=()
+# Entries left in a source folder by the last merge (name collisions)
+MERGE_COLLISIONS=0
 SOURCE_ABS=""
 DEST_ABS=""
 OLD_ENCODED=""
@@ -199,9 +210,9 @@ is_absolute_path() {
     [[ "$path" == /* ]]
 }
 
-# Escape special characters for sed regex patterns
-# Handles: \ [ ] . * ^ $ and the delimiter |
-escape_for_sed() {
+# Escape a literal string for the pattern (left) side of a sed s|||
+# command. Handles: \ [ ] . * ^ $ and the delimiter |
+escape_sed_pattern() {
     local str="$1"
     # Escape backslash first (must be first to avoid double-escaping)
     str="${str//\\/\\\\}"
@@ -216,6 +227,60 @@ escape_for_sed() {
     printf '%s\n' "$str"
 }
 
+# Escape a literal string for the replacement (right) side of a sed s|||
+# command. Handles: \ & (the matched text) and the delimiter |
+escape_sed_replacement() {
+    local str="$1"
+    str="${str//\\/\\\\}"
+    # Yields \& in bash 3.2 and in bash 5.2 with patsub_replacement on;
+    # a replacement held in a variable would lose the backslash in 5.2
+    str="${str//&/\\&}"
+    str="${str//|/\\|}"
+    printf '%s\n' "$str"
+}
+
+# Edit a file in place with sed (macOS sed requires '' after -i)
+sed_in_place() {
+    local file="$1"
+    shift
+    if [[ "$(uname)" == "Darwin" ]]; then
+        sed -i '' "$@" "$file"
+    else
+        sed -i "$@" "$file"
+    fi
+}
+
+# Rewrite project paths in history.jsonl: the exact path, plus the prefix
+# rule (trailing slash) for projects nested inside it
+update_history_paths() {
+    local old_path="$1"
+    local new_path="$2"
+    local old_pattern new_replacement
+    old_pattern=$(escape_sed_pattern "$old_path")
+    new_replacement=$(escape_sed_replacement "$new_path")
+    log_verbose "Escaped source for sed: $old_pattern"
+    log_verbose "Escaped destination for sed: $new_replacement"
+    sed_in_place "$HISTORY_FILE" \
+        -e "s|\"project\":\"$old_pattern\"|\"project\":\"$new_replacement\"|g" \
+        -e "s|\"project\":\"$old_pattern/|\"project\":\"$new_replacement/|g"
+}
+
+# Copy history.jsonl to a backup file and remember it for rollback. The
+# name is unique even for several backups in one second (automatic --fix
+# makes one per fix): .1, .2, ... is appended when the name is taken.
+create_backup() {
+    local base candidate n=0
+    base="$HISTORY_FILE.backup.$(date +%Y%m%d-%H%M%S)"
+    candidate="$base"
+    while [[ -e "$candidate" || -L "$candidate" ]]; do
+        n=$((n + 1))
+        candidate="$base.$n"
+    done
+    cp "$HISTORY_FILE" "$candidate"
+    BACKUP_FILE="$candidate"
+    log_success "Created backup: $BACKUP_FILE"
+}
+
 # Verbose logging (only when -v flag is set)
 log_verbose() {
     if [[ "$VERBOSE" == true ]]; then
@@ -223,65 +288,219 @@ log_verbose() {
     fi
 }
 
-# Check whether a history folder's session files record a working directory
-# that belongs to it. Claude Code stores a "cwd" field in every session
-# entry, and one file can hold several distinct values when a session is
-# resumed from different directories (e.g. the root first, then a
-# .claude-worktrees path). A cwd only counts when it lies strictly inside
-# the given path AND encodes to the folder's own name: a single stray cwd
-# in a look-alike sibling (proj-api with a cwd in proj/sub) must not
-# capture it. Returns 0 on a match, 1 otherwise.
-folder_has_session_under() {
+# Print the distinct cwd values recorded in a history folder's session
+# files. Claude Code stores a "cwd" field in every session entry, and one
+# file can hold several values when a session is resumed from different
+# directories (e.g. the root first, then a .claude-worktrees path).
+folder_cwds() {
     local folder="$1"
-    local source_abs="$2"
-    local folder_name f cwd
-    folder_name=$(basename "$folder")
+    local f
     for f in "$folder"/*.jsonl; do
         if [[ ! -f "$f" ]]; then
             continue
         fi
-        while IFS= read -r cwd; do
-            if [[ "$cwd" == "$source_abs"/* && "$(encode_path "$cwd")" == "$folder_name" ]]; then
-                return 0
-            fi
-        done < <(grep -o '"cwd":"[^"]*"' "$f" 2>/dev/null | cut -d'"' -f4 | sort -u)
+        grep -o '"cwd":"[^"]*"' "$f" 2>/dev/null | cut -d'"' -f4 || true
+    done | sort -u
+}
+
+# Check whether an encoded history folder belongs to a project nested inside
+# old_path. The encoded format is lossy: a sibling like /a/foo-bar shares the
+# encoded prefix of /a/foo, and /a/foo-bar and /a/foo/bar share one name.
+#
+# Evidence comes from the folder's session cwd values and the project paths
+# in history.jsonl (clamp never rewrites cwd, so after an earlier move only
+# history.jsonl has the current path). A path is evidence only if it encodes
+# to the folder's exact name, so a stray cwd in a sibling never counts.
+#
+# The folder is nested if a path strictly under old_path is evidence. If
+# another evidence path lies outside both old_path and new_path and is a
+# live project (listed in history.jsonl or present on disk), the folder is
+# shared with that project: it is skipped with a warning. Outside cwd values
+# of paths that no longer exist are stale (a same-encoding move such as
+# my_app -> my-app keeps cwd at my_app/...) and do not compete.
+# Returns 0 for a nested folder, 1 otherwise.
+is_child_history_folder() {
+    local name="$1"
+    local old_path="$2"
+    local new_path="${3:-}"
+    local projects path owned=false competitor=""
+    projects=$(_extract_history_projects)
+
+    while IFS= read -r path; do
+        if [[ -z "$path" || "$(encode_path "$path")" != "$name" ]]; then
+            continue
+        fi
+        if [[ "$path" == "$old_path"/* ]]; then
+            owned=true
+        elif [[ "$path" == "$old_path" ]]; then
+            continue
+        elif [[ -n "$new_path" && ( "$path" == "$new_path" || "$path" == "$new_path"/* ) ]]; then
+            continue
+        elif [[ -z "$competitor" ]] && { [[ -d "$path" ]] || _list_has "$projects" "$path"; }; then
+            competitor="$path"
+        fi
+    done < <({ folder_cwds "$PROJECTS_DIR/$name"; printf '%s\n' "$projects"; } | sort -u)
+
+    if [[ "$owned" != true ]]; then
+        return 1
+    fi
+    if [[ -n "$competitor" ]]; then
+        log_warn "Skipping history folder $name: it also belongs to $competitor (outside $old_path, same encoded name). Move it by hand if it belongs to the moved project."
+        return 1
+    fi
+    return 0
+}
+
+# Build the complete list of history folder migrations for a move or fix
+# before anything is changed: the root folder, then every confirmed nested
+# folder (sub-projects, worktrees) under the "<old_encoded>-" prefix. Fills
+# PLAN_SRC, PLAN_DST and PLAN_KIND. The new root name is not skipped: with
+# /w/proj -> /w/proj-sub it can be the old /w/proj/sub folder, which must
+# move on to /w/proj-sub/sub. Paths that share an encoding (my_app ->
+# my-app) rename nothing, so the plan is empty.
+build_history_plan() {
+    local old_path="$1"
+    local new_path="$2"
+    local old_encoded="$3"
+    local new_encoded="$4"
+    local folder name
+    PLAN_SRC=()
+    PLAN_DST=()
+    PLAN_KIND=()
+    PLAN_CUR=()
+    if [[ "$old_encoded" == "$new_encoded" ]]; then
+        return 0
+    fi
+    if [[ -d "$PROJECTS_DIR/$old_encoded" || -L "$PROJECTS_DIR/$old_encoded" ]]; then
+        PLAN_SRC+=("$old_encoded")
+        PLAN_DST+=("$new_encoded")
+        PLAN_KIND+=("root")
+    fi
+    for folder in "$PROJECTS_DIR/$old_encoded"-*; do
+        if [[ ! -d "$folder" ]]; then
+            continue
+        fi
+        name=$(basename "$folder")
+        if is_child_history_folder "$name" "$old_path" "$new_path"; then
+            PLAN_SRC+=("$name")
+            PLAN_DST+=("$new_encoded${name#"$old_encoded"}")
+            PLAN_KIND+=("nested")
+        fi
+    done
+}
+
+# Succeed if the folder name is the source of a planned migration
+plan_has_source() {
+    local name="$1"
+    local i
+    for ((i = 0; i < ${#PLAN_SRC[@]}; i++)); do
+        if [[ "${PLAN_SRC[$i]}" == "$name" ]]; then
+            return 0
+        fi
     done
     return 1
 }
 
-# Check whether an encoded history folder belongs to a project nested inside
-# the given path. The encoded format is lossy: a sibling like /a/foo-bar
-# shares the encoded prefix of /a/foo, so a name match alone is not enough.
-# Confirm against the cwd values recorded in the folder's session files,
-# then against the nested paths listed in history.jsonl. The history.jsonl
-# check is always tried: clamp does not rewrite cwd, so after an earlier
-# move the recorded cwd still holds the pre-move path. Both checks require
-# the path to encode to the folder name, so neither matches a sibling.
-is_child_history_folder() {
+# Succeed if the folder name is the destination of a planned migration
+plan_has_destination() {
     local name="$1"
-    local source_abs="$2"
-    if folder_has_session_under "$PROJECTS_DIR/$name" "$source_abs"; then
-        return 0
-    fi
-
-    if [[ -f "$HISTORY_FILE" ]]; then
-        local project
-        while IFS= read -r project; do
-            if [[ "$project" != "$source_abs"/* ]]; then
-                continue
-            fi
-            if [[ "$(encode_path "$project")" == "$name" ]]; then
-                return 0
-            fi
-        done < <(grep -o '"project":"[^"]*"' "$HISTORY_FILE" 2>/dev/null | cut -d'"' -f4 | sort -u)
-    fi
+    local i
+    for ((i = 0; i < ${#PLAN_DST[@]}; i++)); do
+        if [[ "${PLAN_DST[$i]}" == "$name" ]]; then
+            return 0
+        fi
+    done
     return 1
+}
+
+# Succeed if planned migration $1 merges into a folder that stays in place.
+# A destination that is itself a moving source is free once staged.
+plan_will_merge() {
+    local i="$1"
+    [[ -d "$PROJECTS_DIR/${PLAN_DST[$i]}" ]] && ! plan_has_source "${PLAN_DST[$i]}"
+}
+
+# Succeed if any planned source is also a planned destination, so the plan
+# is applied through staging folders
+plan_has_overlap() {
+    local i
+    for ((i = 0; i < ${#PLAN_SRC[@]}; i++)); do
+        if plan_has_destination "${PLAN_SRC[$i]}"; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Reject a plan before anything is changed if an endpoint is a symlink, is
+# not a directory, or both endpoints are the same directory. A symlinked
+# folder would redirect session files outside $PROJECTS_DIR.
+validate_history_plan() {
+    local i src dst
+    for ((i = 0; i < ${#PLAN_SRC[@]}; i++)); do
+        src="$PROJECTS_DIR/${PLAN_SRC[$i]}"
+        dst="$PROJECTS_DIR/${PLAN_DST[$i]}"
+        if [[ -L "$src" || ! -d "$src" ]]; then
+            log_error "History folder is a symlink or not a directory, refusing to migrate it: $src"
+            return 1
+        fi
+        if [[ -L "$dst" ]]; then
+            log_error "Destination history folder is a symlink, refusing to write through it: $dst"
+            return 1
+        fi
+        if [[ -e "$dst" && ! -d "$dst" ]]; then
+            log_error "Destination history folder exists and is not a directory: $dst"
+            return 1
+        fi
+        if [[ -e "$dst" && "$src" -ef "$dst" ]]; then
+            log_error "Source and destination history folders are the same directory: $src"
+            return 1
+        fi
+    done
+}
+
+# Print the planned nested migrations (for previews)
+print_nested_plan() {
+    local indent="$1"
+    local i
+    for ((i = 0; i < ${#PLAN_SRC[@]}; i++)); do
+        if [[ "${PLAN_KIND[$i]}" != "nested" ]]; then
+            continue
+        fi
+        echo "$indent${PLAN_SRC[$i]}/"
+        if plan_will_merge "$i"; then
+            echo "$indent  → ${PLAN_DST[$i]}/ (exists, contents will be merged)"
+        else
+            echo "$indent  → ${PLAN_DST[$i]}/"
+        fi
+    done
+}
+
+# Count planned nested migrations
+plan_nested_count() {
+    local i n=0
+    for ((i = 0; i < ${#PLAN_KIND[@]}; i++)); do
+        if [[ "${PLAN_KIND[$i]}" == "nested" ]]; then
+            n=$((n + 1))
+        fi
+    done
+    echo "$n"
+}
+
+# mv that is recorded in the rollback journal
+journal_mv() {
+    local src="$1"
+    local dst="$2"
+    mv "$src" "$dst"
+    RB_OP+=("mv")
+    RB_SRC+=("$src")
+    RB_DST+=("$dst")
 }
 
 # Move the contents of one directory into another that already exists,
 # recursing into subdirectories present on both sides (such as memory/).
-# Every moved entry is recorded in MERGED_SRC/MERGED_DST and every source
-# directory removed once empty in MERGED_RMDIRS, so cleanup can undo it.
+# Every moved entry is journaled. Source directories are not removed here:
+# they go to DEFERRED_RMDIRS (deepest first) for commit_history_plan.
 # Entries that collide with a file at the destination stay in the source
 # with a warning; the destination copy wins.
 _merge_dir_contents() {
@@ -298,119 +517,156 @@ _merge_dir_contents() {
                 _merge_dir_contents "$entry" "$dst/$name"
             else
                 log_warn "Already exists at destination, left in place: $entry"
+                MERGE_COLLISIONS=$((MERGE_COLLISIONS + 1))
             fi
             continue
         fi
-        mv "$entry" "$dst/$name"
-        MERGED_SRC+=("$entry")
-        MERGED_DST+=("$dst/$name")
+        journal_mv "$entry" "$dst/$name"
     done
-    if rmdir "$src" 2>/dev/null; then
-        MERGED_RMDIRS+=("$src")
-    fi
+    DEFERRED_RMDIRS+=("$src")
 }
 
 # Merge the contents of a history folder into one that already exists at
 # the destination name. A plain mv would nest the source folder inside the
 # destination, hiding every session from claude --resume. Session files are
 # named by UUID so collisions are rare; subdirectories such as memory/ are
-# merged recursively. Removes the source folder once empty.
+# merged recursively. The emptied source is removed on commit.
 merge_history_folder() {
     local src="$1"
     local dst="$2"
     log_info "Destination exists, merging contents: $(basename "$dst")"
+    MERGE_COLLISIONS=0
     _merge_dir_contents "$src" "$dst"
-    if [[ -d "$src" ]]; then
-        log_warn "Source folder not empty after merge (colliding entries kept), review it before --prune: $src"
+    if [[ $MERGE_COLLISIONS -gt 0 ]]; then
+        log_warn "Source folder not empty after merge ($MERGE_COLLISIONS colliding entries kept), review it before --prune: $src"
     else
         log_success "Merged history folder: $(basename "$src")"
     fi
 }
 
-# List encoded history folders of projects nested inside the given path
-# (sub-projects, worktrees). Prints one folder name per line. The old and
-# new root folders are never children: with /w/proj -> /w/proj-v2 the new
-# root "-w-proj-v2" also matches the "-w-proj-*" pattern. Callers must run
-# this before renaming the root folder.
-find_child_history_folders() {
-    local old_encoded="$1"
-    local source_abs="$2"
-    local new_encoded="${3:-}"
-    local folder name
-    for folder in "$PROJECTS_DIR/$old_encoded"-*; do
-        if [[ ! -d "$folder" ]]; then
+# Apply the plan built by build_history_plan. One source can be another's
+# destination (/w/proj -> /w/proj-sub with /w/proj/sub, or /w/proj/sub and
+# /w/proj/v2/sub with /w/proj -> /w/proj-v2). Phase A moves every such
+# source to a unique staging name inside $PROJECTS_DIR (same filesystem, so
+# mv is a rename); phase B then renames or merges each folder into its
+# destination, which is no longer a moving source. Every mv is journaled.
+apply_history_plan() {
+    local i n stage k src dst
+    n=${#PLAN_SRC[@]}
+    PLAN_CUR=()
+    for ((i = 0; i < n; i++)); do
+        PLAN_CUR+=("${PLAN_SRC[$i]}")
+    done
+
+    # Phase A: stage sources that are another migration's destination
+    for ((i = 0; i < n; i++)); do
+        if ! plan_has_destination "${PLAN_SRC[$i]}"; then
             continue
         fi
-        name=$(basename "$folder")
-        if [[ "$name" == "$old_encoded" || "$name" == "$new_encoded" ]]; then
+        stage=".clamp-stage-$$-$i"
+        k=0
+        while [[ -e "$PROJECTS_DIR/$stage" || -L "$PROJECTS_DIR/$stage" ]]; do
+            k=$((k + 1))
+            stage=".clamp-stage-$$-$i-$k"
+        done
+        journal_mv "$PROJECTS_DIR/${PLAN_SRC[$i]}" "$PROJECTS_DIR/$stage"
+        PLAN_CUR[i]="$stage"
+        log_verbose "Staged ${PLAN_SRC[$i]} as $stage"
+    done
+
+    # Phase B: rename or merge every folder into its destination
+    for ((i = 0; i < n; i++)); do
+        src="$PROJECTS_DIR/${PLAN_CUR[$i]}"
+        dst="$PROJECTS_DIR/${PLAN_DST[$i]}"
+        if [[ -L "$dst" ]]; then
+            log_error "Destination history folder is a symlink, refusing to write through it: $dst"
+            return 1
+        fi
+        if [[ -d "$dst" ]]; then
+            merge_history_folder "$src" "$dst"
             continue
         fi
-        if is_child_history_folder "$name" "$source_abs"; then
-            printf '%s\n' "$name"
+        journal_mv "$src" "$dst"
+        if [[ "${PLAN_KIND[$i]}" == "root" ]]; then
+            HISTORY_FOLDER_MOVED=true
+            log_success "Renamed history folder"
+        else
+            log_success "Renamed nested history folder: ${PLAN_SRC[$i]}"
         fi
     done
 }
 
-# Rename (or merge) the nested history folders listed in $1 from the old
-# root prefix to the new one, tracking renames for rollback. A child whose
-# name does not change (old and new paths share an encoding) is skipped.
-migrate_child_history_folders() {
-    local child_folders="$1"
-    local old_encoded="$2"
-    local new_encoded="$3"
-    local child new_child
-    while IFS= read -r child; do
-        if [[ -z "$child" ]]; then
+# Commit a migration once history.jsonl is updated. From here on it is not
+# rolled back: the journal and backup reference are cleared, directories
+# emptied by merges are removed (deepest first; one that still holds a
+# colliding entry stays), and a staging folder that still holds colliding
+# entries gets its original name back, or a conflict name if that is taken.
+commit_history_plan() {
+    local i stage orig target k
+    RB_OP=()
+    RB_SRC=()
+    RB_DST=()
+    BACKUP_FILE=""
+    PROJECT_FOLDER_MOVED=false
+    HISTORY_FOLDER_MOVED=false
+
+    for ((i = 0; i < ${#DEFERRED_RMDIRS[@]}; i++)); do
+        rmdir "${DEFERRED_RMDIRS[$i]}" 2>/dev/null || true
+    done
+    DEFERRED_RMDIRS=()
+
+    for ((i = 0; i < ${#PLAN_CUR[@]}; i++)); do
+        stage="${PLAN_CUR[$i]}"
+        orig="${PLAN_SRC[$i]}"
+        if [[ "$stage" == "$orig" || ! -d "$PROJECTS_DIR/$stage" ]]; then
             continue
         fi
-        new_child="$new_encoded${child#"$old_encoded"}"
-        if [[ "$new_child" == "$child" ]]; then
-            continue
+        target="$orig"
+        k=0
+        if [[ -e "$PROJECTS_DIR/$target" || -L "$PROJECTS_DIR/$target" ]]; then
+            target=".clamp-conflict-$$-$i"
+            while [[ -e "$PROJECTS_DIR/$target" || -L "$PROJECTS_DIR/$target" ]]; do
+                k=$((k + 1))
+                target=".clamp-conflict-$$-$i-$k"
+            done
         fi
-        if [[ -d "$PROJECTS_DIR/$new_child" ]]; then
-            merge_history_folder "$PROJECTS_DIR/$child" "$PROJECTS_DIR/$new_child"
-            continue
+        if mv "$PROJECTS_DIR/$stage" "$PROJECTS_DIR/$target" 2>/dev/null; then
+            log_warn "Colliding entries of $orig kept in $PROJECTS_DIR/$target, review it before --prune"
+        else
+            log_warn "Colliding entries of $orig kept in $PROJECTS_DIR/$stage, review it before --prune"
         fi
-        mv "$PROJECTS_DIR/$child" "$PROJECTS_DIR/$new_child"
-        CHILD_FOLDERS_OLD+=("$child")
-        CHILD_FOLDERS_NEW+=("$new_child")
-        log_success "Renamed nested history folder: $child"
-    done <<< "$child_folders"
+    done
+    PLAN_CUR=()
 }
 
-# Undo history folder changes made by move or fix, newest first: merged
-# entries go back to their original folders (recreating removed source
-# directories), nested folders and then the root folder are renamed back.
-rollback_history_folders() {
-    local i
-    if [[ ${#MERGED_RMDIRS[@]} -gt 0 ]]; then
-        for ((i = ${#MERGED_RMDIRS[@]} - 1; i >= 0; i--)); do
-            mkdir -p "${MERGED_RMDIRS[$i]}"
-        done
+# Undo every journaled mv, newest first. Directories emptied by merges are
+# still in place (their removal waits for commit), so every entry returns to
+# its original directory and staged folders unwind in order. A step that
+# cannot be undone is reported and counted in ROLLBACK_ERRORS; the rest of
+# the journal is still replayed.
+rollback_journal() {
+    local i src dst count
+    count=${#RB_OP[@]}
+    for ((i = count - 1; i >= 0; i--)); do
+        src="${RB_SRC[$i]}"
+        dst="${RB_DST[$i]}"
+        if [[ ! -e "$dst" && ! -L "$dst" ]]; then
+            log_error "Rollback: $dst is missing, cannot move it back to $src"
+            ROLLBACK_ERRORS=$((ROLLBACK_ERRORS + 1))
+        elif [[ -e "$src" || -L "$src" ]]; then
+            log_error "Rollback: $src already exists, left $dst in place"
+            ROLLBACK_ERRORS=$((ROLLBACK_ERRORS + 1))
+        elif ! mv "$dst" "$src"; then
+            log_error "Rollback: could not move $dst back to $src"
+            ROLLBACK_ERRORS=$((ROLLBACK_ERRORS + 1))
+        fi
+    done
+    if [[ $count -gt 0 ]]; then
+        log_info "Replayed $count recorded move(s) in reverse order"
     fi
-    if [[ ${#MERGED_DST[@]} -gt 0 ]]; then
-        for ((i = ${#MERGED_DST[@]} - 1; i >= 0; i--)); do
-            if [[ ( -e "${MERGED_DST[$i]}" || -L "${MERGED_DST[$i]}" ) && ! -e "${MERGED_SRC[$i]}" ]]; then
-                mkdir -p "$(dirname "${MERGED_SRC[$i]}")"
-                mv "${MERGED_DST[$i]}" "${MERGED_SRC[$i]}"
-            fi
-        done
-        log_info "Restored merged session files"
-    fi
-
-    if [[ ${#CHILD_FOLDERS_NEW[@]} -gt 0 ]]; then
-        for ((i = ${#CHILD_FOLDERS_NEW[@]} - 1; i >= 0; i--)); do
-            if [[ -d "$PROJECTS_DIR/${CHILD_FOLDERS_NEW[$i]}" && ! -e "$PROJECTS_DIR/${CHILD_FOLDERS_OLD[$i]}" ]]; then
-                mv "$PROJECTS_DIR/${CHILD_FOLDERS_NEW[$i]}" "$PROJECTS_DIR/${CHILD_FOLDERS_OLD[$i]}"
-            fi
-        done
-        log_info "Restored nested history folders"
-    fi
-
-    if [[ "$HISTORY_FOLDER_MOVED" == true && -d "$PROJECTS_DIR/$NEW_ENCODED" && ! -e "$PROJECTS_DIR/$OLD_ENCODED" ]]; then
-        mv "$PROJECTS_DIR/$NEW_ENCODED" "$PROJECTS_DIR/$OLD_ENCODED"
-        log_info "Restored history folder"
-    fi
+    RB_OP=()
+    RB_SRC=()
+    RB_DST=()
 }
 
 # Rollback on failure
@@ -425,33 +681,30 @@ cleanup() {
 
     # Only perform rollback if an operation actually started modifying state
     local has_state_to_rollback=false
-    if [[ -n "$BACKUP_FILE" || "$PROJECT_FOLDER_MOVED" == true || "$HISTORY_FOLDER_MOVED" == true || "$HISTORY_MODIFIED" == true || ${#CHILD_FOLDERS_NEW[@]} -gt 0 || ${#MERGED_DST[@]} -gt 0 || ${#MERGED_RMDIRS[@]} -gt 0 ]]; then
+    if [[ -n "$BACKUP_FILE" || "$PROJECT_FOLDER_MOVED" == true || "$HISTORY_FOLDER_MOVED" == true || "$HISTORY_MODIFIED" == true || ${#RB_OP[@]} -gt 0 ]]; then
         has_state_to_rollback=true
     fi
 
     if [[ $exit_code -ne 0 && "$DRY_RUN" == false && "$has_state_to_rollback" == true ]]; then
         echo ""
         log_error "Operation failed! Initiating rollback..."
+        ROLLBACK_ERRORS=0
 
-        # Restore history.jsonl from backup
-        if [[ -n "$BACKUP_FILE" && -f "$BACKUP_FILE" ]]; then
-            cp "$BACKUP_FILE" "$HISTORY_FILE"
-            log_info "Restored history.jsonl from backup"
+        # Restore history.jsonl from backup (only possible with a backup)
+        if [[ -n "$BACKUP_FILE" ]]; then
+            if [[ -f "$BACKUP_FILE" ]] && cp "$BACKUP_FILE" "$HISTORY_FILE"; then
+                log_info "Restored history.jsonl from backup"
+            else
+                log_error "Rollback: could not restore history.jsonl from $BACKUP_FILE"
+                ROLLBACK_ERRORS=$((ROLLBACK_ERRORS + 1))
+            fi
         fi
 
         case "$OPERATION" in
-            move)
-                rollback_history_folders
-
-                # Move project folder back
-                if [[ "$PROJECT_FOLDER_MOVED" == true && -d "$DEST_ABS" ]]; then
-                    mv "$DEST_ABS" "$SOURCE_ABS"
-                    log_info "Restored project folder"
-                fi
-                ;;
-            fix)
-                # The project folder was moved by the user, leave it alone
-                rollback_history_folders
+            move|fix)
+                # Every history folder change and, for move, the project
+                # folder move are in the journal. Fix never moved the project.
+                rollback_journal
                 ;;
             unpack)
                 # Clean up partially unpacked project
@@ -469,7 +722,11 @@ cleanup() {
             # remove and pack operations don't need additional rollback beyond history.jsonl
         esac
 
-        log_info "Rollback complete"
+        if [[ $ROLLBACK_ERRORS -eq 0 ]]; then
+            log_info "Rollback complete"
+        else
+            log_error "Rollback incomplete ($ROLLBACK_ERRORS error(s))"
+        fi
     fi
 }
 
@@ -826,6 +1083,13 @@ validate_move() {
         log_warn "Looking for: $PROJECTS_DIR/$OLD_ENCODED"
         echo "The project will be moved but there's no session history to migrate."
     fi
+
+    # Plan every history folder migration (root and nested) before anything
+    # is changed; the preview and the move both use this plan
+    build_history_plan "$SOURCE_ABS" "$DEST_ABS" "$OLD_ENCODED" "$NEW_ENCODED"
+    if ! validate_history_plan; then
+        exit 1
+    fi
 }
 
 # Validate inputs for remove operation
@@ -1017,7 +1281,7 @@ show_preview_move() {
     echo "History Migration:"
     echo "  From: $PROJECTS_DIR/$OLD_ENCODED/"
     echo "  To:   $PROJECTS_DIR/$NEW_ENCODED/"
-    if [[ "$OLD_ENCODED" != "$NEW_ENCODED" && -d "$PROJECTS_DIR/$OLD_ENCODED" && -d "$PROJECTS_DIR/$NEW_ENCODED" ]]; then
+    if [[ ${#PLAN_KIND[@]} -gt 0 && "${PLAN_KIND[0]}" == "root" ]] && plan_will_merge 0; then
         echo "  Note: destination folder exists, contents will be merged"
     fi
 
@@ -1032,17 +1296,14 @@ show_preview_move() {
     echo ""
 
     # Nested project histories (sub-projects, worktrees)
-    local child_folders child
-    child_folders=""
-    if [[ "$OLD_ENCODED" != "$NEW_ENCODED" ]]; then
-        child_folders=$(find_child_history_folders "$OLD_ENCODED" "$SOURCE_ABS" "$NEW_ENCODED")
-    fi
-    if [[ -n "$child_folders" ]]; then
+    if [[ "$(plan_nested_count)" -gt 0 ]]; then
         echo "Nested Project Histories:"
-        while IFS= read -r child; do
-            echo "  $child/"
-            echo "    → $NEW_ENCODED${child#"$OLD_ENCODED"}/"
-        done <<< "$child_folders"
+        print_nested_plan "  "
+        echo ""
+    fi
+    if plan_has_overlap; then
+        echo "Note: some old and new history folder names overlap; those folders"
+        echo "      are moved through a temporary staging name inside $PROJECTS_DIR"
         echo ""
     fi
 
@@ -1274,67 +1535,33 @@ execute_move() {
 
     # Step 1: Backup history.jsonl
     if [[ "$BACKUP" == true && -f "$HISTORY_FILE" ]]; then
-        BACKUP_FILE="$HISTORY_FILE.backup.$(date +%Y%m%d-%H%M%S)"
-        cp "$HISTORY_FILE" "$BACKUP_FILE"
-        log_success "Created backup: $BACKUP_FILE"
+        create_backup
     fi
 
-    # Step 2: Move project folder
+    # Step 2: Move project folder (journaled, so rollback moves it back last)
     log_info "Moving project folder..."
-    mv "$SOURCE_ABS" "$DEST_ABS"
+    journal_mv "$SOURCE_ABS" "$DEST_ABS"
     PROJECT_FOLDER_MOVED=true
     log_success "Moved project to: $DEST_ABS"
 
-    # Find nested history folders before step 3 renames the root folder:
-    # afterwards a new root name that extends the old one (proj -> proj-v2)
-    # would itself match the old root's "-*" pattern
-    local child_folders
-    child_folders=$(find_child_history_folders "$OLD_ENCODED" "$SOURCE_ABS" "$NEW_ENCODED")
-
-    # Step 3: Rename history folder. If the destination folder already
-    # exists (claude was opened at the new location before the migration),
-    # merge into it instead of nesting the old folder inside.
-    # Different paths can share an encoding (e.g. my_app and my-app); then there is nothing to rename
-    if [[ -d "$PROJECTS_DIR/$OLD_ENCODED" && "$OLD_ENCODED" != "$NEW_ENCODED" ]]; then
-        log_info "Renaming history folder..."
-        if [[ -d "$PROJECTS_DIR/$NEW_ENCODED" ]]; then
-            merge_history_folder "$PROJECTS_DIR/$OLD_ENCODED" "$PROJECTS_DIR/$NEW_ENCODED"
-        else
-            mv "$PROJECTS_DIR/$OLD_ENCODED" "$PROJECTS_DIR/$NEW_ENCODED"
-            HISTORY_FOLDER_MOVED=true
-            log_success "Renamed history folder"
-        fi
+    # Step 3: Rename or merge the history folders planned in validate_move:
+    # the root folder plus those of nested projects (sub-projects,
+    # worktrees). An existing destination folder (claude was opened at the
+    # new location) is merged into instead of nesting the old folder inside.
+    if [[ ${#PLAN_SRC[@]} -gt 0 ]]; then
+        log_info "Migrating history folders..."
+        apply_history_plan
     fi
 
-    # Step 3b: Rename history folders of projects nested inside the moved
-    # project (sub-projects, worktrees), which have their own encoded folders
-    migrate_child_history_folders "$child_folders" "$OLD_ENCODED" "$NEW_ENCODED"
-
-    # Step 4: Update history.jsonl
+    # Step 4: Update history.jsonl (exact path plus nested paths)
     if [[ -f "$HISTORY_FILE" ]]; then
         log_info "Updating history index..."
-        # Escape special characters for sed (handles [], *, ., ^, $, etc.)
-        local old_escaped
-        local new_escaped
-        old_escaped=$(escape_for_sed "$SOURCE_ABS")
-        new_escaped=$(escape_for_sed "$DEST_ABS")
-        log_verbose "Escaped source for sed: $old_escaped"
-        log_verbose "Escaped destination for sed: $new_escaped"
-
-        # Two patterns: exact match for the project itself, prefix match
-        # (trailing slash) for projects nested inside it
-        # macOS sed requires '' after -i, Linux doesn't
-        if [[ "$(uname)" == "Darwin" ]]; then
-            sed -i '' \
-                -e "s|\"project\":\"$old_escaped\"|\"project\":\"$new_escaped\"|g" \
-                -e "s|\"project\":\"$old_escaped/|\"project\":\"$new_escaped/|g" "$HISTORY_FILE"
-        else
-            sed -i \
-                -e "s|\"project\":\"$old_escaped\"|\"project\":\"$new_escaped\"|g" \
-                -e "s|\"project\":\"$old_escaped/|\"project\":\"$new_escaped/|g" "$HISTORY_FILE"
-        fi
+        update_history_paths "$SOURCE_ABS" "$DEST_ABS"
         log_success "Updated history index"
     fi
+
+    # Step 5: Commit (remove folders emptied by merges)
+    commit_history_plan
 
     echo ""
     log_success "Migration complete!"
@@ -1350,16 +1577,12 @@ execute_remove() {
 
     # Step 1: Backup history.jsonl (for potential recovery)
     if [[ "$BACKUP" == true && -f "$HISTORY_FILE" ]]; then
-        BACKUP_FILE="$HISTORY_FILE.backup.$(date +%Y%m%d-%H%M%S)"
-        cp "$HISTORY_FILE" "$BACKUP_FILE"
-        log_success "Created backup: $BACKUP_FILE"
+        create_backup
     fi
 
     # Step 2: Remove entries from history.jsonl
     if [[ -f "$HISTORY_FILE" ]]; then
         log_info "Removing entries from history index..."
-        local old_escaped
-        old_escaped=$(escape_for_sed "$SOURCE_ABS")
         # Create temp file without matching lines
         grep -v -F "\"project\":\"$SOURCE_ABS\"" "$HISTORY_FILE" > "$HISTORY_FILE.tmp" || true
         mv "$HISTORY_FILE.tmp" "$HISTORY_FILE"
@@ -1488,9 +1711,7 @@ execute_unpack() {
 
     # Step 3: Backup history.jsonl
     if [[ "$BACKUP" == true && -f "$HISTORY_FILE" ]]; then
-        BACKUP_FILE="$HISTORY_FILE.backup.$(date +%Y%m%d-%H%M%S)"
-        cp "$HISTORY_FILE" "$BACKUP_FILE"
-        log_success "Created backup: $BACKUP_FILE"
+        create_backup
     fi
 
     # Step 4: Remove existing destination if force
@@ -1519,18 +1740,14 @@ execute_unpack() {
         # Rewrite paths in session JSONL files
         if [[ -n "$original_path" && "$original_path" != "$DEST_ABS" ]]; then
             log_info "Rewriting paths in session files..."
-            local old_escaped new_escaped
-            old_escaped=$(escape_for_sed "$original_path")
-            new_escaped=$(escape_for_sed "$DEST_ABS")
+            local old_pattern new_replacement
+            old_pattern=$(escape_sed_pattern "$original_path")
+            new_replacement=$(escape_sed_replacement "$DEST_ABS")
 
             # Find and update all JSONL files
             find "$PROJECTS_DIR/$NEW_ENCODED" -name "*.jsonl" -type f | while read -r jsonl_file; do
                 log_verbose "Updating: $jsonl_file"
-                if [[ "$(uname)" == "Darwin" ]]; then
-                    sed -i '' "s|$old_escaped|$new_escaped|g" "$jsonl_file"
-                else
-                    sed -i "s|$old_escaped|$new_escaped|g" "$jsonl_file"
-                fi
+                sed_in_place "$jsonl_file" "s|$old_pattern|$new_replacement|g"
             done
             log_success "Rewrote paths in session files"
         fi
@@ -1543,15 +1760,10 @@ execute_unpack() {
 
         # Rewrite paths in history entries before appending
         if [[ -n "$original_path" && "$original_path" != "$DEST_ABS" ]]; then
-            local old_escaped new_escaped
-            old_escaped=$(escape_for_sed "$original_path")
-            new_escaped=$(escape_for_sed "$DEST_ABS")
-
-            if [[ "$(uname)" == "Darwin" ]]; then
-                sed -i '' "s|$old_escaped|$new_escaped|g" "$TEMP_DIR/history-entries.jsonl"
-            else
-                sed -i "s|$old_escaped|$new_escaped|g" "$TEMP_DIR/history-entries.jsonl"
-            fi
+            local old_pattern new_replacement
+            old_pattern=$(escape_sed_pattern "$original_path")
+            new_replacement=$(escape_sed_replacement "$DEST_ABS")
+            sed_in_place "$TEMP_DIR/history-entries.jsonl" "s|$old_pattern|$new_replacement|g"
         fi
 
         # Append to history file
@@ -2070,14 +2282,24 @@ execute_fix_explicit() {
 
     local changes=0
 
-    # Check and rename session folder
+    # Plan every history folder migration (root and nested) before
+    # anything is changed, and refuse symlinked or aliased folders
+    build_history_plan "$old_path" "$new_path" "$old_encoded" "$new_encoded"
+    if ! validate_history_plan; then
+        return 1
+    fi
+
     if [[ "$old_encoded" == "$new_encoded" ]]; then
         # Different paths can share an encoding (e.g. my_app and my-app);
         # session folders then already have the right names
         log_info "Session folder name unchanged (both paths share an encoding)"
-    elif [[ -d "$PROJECTS_DIR/$old_encoded" ]]; then
+    elif [[ ${#PLAN_KIND[@]} -gt 0 && "${PLAN_KIND[0]}" == "root" ]]; then
         echo "Session folder: $PROJECTS_DIR/$old_encoded/"
-        echo "  → $PROJECTS_DIR/$new_encoded/"
+        if plan_will_merge 0; then
+            echo "  → $PROJECTS_DIR/$new_encoded/ (exists, contents will be merged)"
+        else
+            echo "  → $PROJECTS_DIR/$new_encoded/"
+        fi
         changes=1
     elif [[ -d "$PROJECTS_DIR/$new_encoded" ]]; then
         log_info "Session folder already at new location"
@@ -2085,17 +2307,15 @@ execute_fix_explicit() {
         log_warn "No session folder found for either path"
     fi
 
-    # Check session folders of nested projects (sub-projects, worktrees)
-    local child_folders="" child
-    if [[ "$old_encoded" != "$new_encoded" ]]; then
-        child_folders=$(find_child_history_folders "$old_encoded" "$old_path" "$new_encoded")
-    fi
-    if [[ -n "$child_folders" ]]; then
-        while IFS= read -r child; do
-            echo "Nested session folder: $PROJECTS_DIR/$child/"
-            echo "  → $PROJECTS_DIR/$new_encoded${child#"$old_encoded"}/"
-        done <<< "$child_folders"
+    # Session folders of nested projects (sub-projects, worktrees)
+    if [[ "$(plan_nested_count)" -gt 0 ]]; then
+        echo "Nested session folders:"
+        print_nested_plan "  $PROJECTS_DIR/"
         changes=1
+    fi
+    if plan_has_overlap; then
+        echo "Note: some old and new session folder names overlap; those folders"
+        echo "      are moved through a temporary staging name inside $PROJECTS_DIR"
     fi
 
     # Check history entries (exact path plus nested paths)
@@ -2136,56 +2356,35 @@ execute_fix_explicit() {
     fi
 
     # Track this fix for rollback. Auto-detect mode can apply several fixes
-    # in one run; each is complete once it returns, so a failure only rolls
-    # back the fix in progress (its backup holds the state before it)
+    # in one run; each one is committed before it returns, so a failure only
+    # rolls back the fix in progress (its backup holds the state before it)
     BACKUP_FILE=""
     HISTORY_FOLDER_MOVED=false
-    CHILD_FOLDERS_OLD=()
-    CHILD_FOLDERS_NEW=()
-    MERGED_SRC=()
-    MERGED_DST=()
-    MERGED_RMDIRS=()
+    RB_OP=()
+    RB_SRC=()
+    RB_DST=()
+    DEFERRED_RMDIRS=()
     OLD_ENCODED="$old_encoded"
     NEW_ENCODED="$new_encoded"
 
     # Backup
     if [[ "$BACKUP" == true && -f "$HISTORY_FILE" ]]; then
-        BACKUP_FILE="$HISTORY_FILE.backup.$(date +%Y%m%d-%H%M%S)"
-        cp "$HISTORY_FILE" "$BACKUP_FILE"
-        log_success "Created backup: $BACKUP_FILE"
+        create_backup
     fi
 
-    # Rename session folder, merging if the destination already exists
-    if [[ -d "$PROJECTS_DIR/$old_encoded" && "$old_encoded" != "$new_encoded" ]]; then
-        if [[ -d "$PROJECTS_DIR/$new_encoded" ]]; then
-            merge_history_folder "$PROJECTS_DIR/$old_encoded" "$PROJECTS_DIR/$new_encoded"
-        else
-            mv "$PROJECTS_DIR/$old_encoded" "$PROJECTS_DIR/$new_encoded"
-            HISTORY_FOLDER_MOVED=true
-            log_success "Renamed session folder"
-        fi
+    # Rename or merge the root and nested session folders
+    if [[ ${#PLAN_SRC[@]} -gt 0 ]]; then
+        apply_history_plan
     fi
-
-    # Rename nested session folders, merging if the destination exists
-    migrate_child_history_folders "$child_folders" "$old_encoded" "$new_encoded"
 
     # Update history.jsonl (exact path plus nested paths)
     if [[ -f "$HISTORY_FILE" && $((entry_count + nested_entry_count)) -gt 0 ]]; then
-        local old_escaped new_escaped
-        old_escaped=$(escape_for_sed "$old_path")
-        new_escaped=$(escape_for_sed "$new_path")
-
-        if [[ "$(uname)" == "Darwin" ]]; then
-            sed -i '' \
-                -e "s|\"project\":\"$old_escaped\"|\"project\":\"$new_escaped\"|g" \
-                -e "s|\"project\":\"$old_escaped/|\"project\":\"$new_escaped/|g" "$HISTORY_FILE"
-        else
-            sed -i \
-                -e "s|\"project\":\"$old_escaped\"|\"project\":\"$new_escaped\"|g" \
-                -e "s|\"project\":\"$old_escaped/|\"project\":\"$new_escaped/|g" "$HISTORY_FILE"
-        fi
+        update_history_paths "$old_path" "$new_path"
         log_success "Updated $((entry_count + nested_entry_count)) history entries"
     fi
+
+    # Commit (remove folders emptied by merges)
+    commit_history_plan
 
     echo ""
     log_success "Fix complete!"

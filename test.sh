@@ -2695,6 +2695,24 @@ test_win_custom_config_dir() {
     assert_eq "$(cat "$default_dir/history.jsonl")" ""
 }
 
+test_move_reads_piped_confirmation() {
+    create_mock_project "$TEST_DIR/src"
+    echo y | "$SCRIPT" "$TEST_DIR/src" "$TEST_DIR/dst" || return 1
+    assert_dir_exists "$TEST_DIR/dst"
+}
+
+test_fix_auto_reads_piped_answers() {
+    create_mock_project "$TEST_DIR/old/a-project"
+    create_mock_project "$TEST_DIR/old/b-project"
+    mkdir -p "$TEST_DIR/new"
+    mv "$TEST_DIR/old/a-project" "$TEST_DIR/old/b-project" "$TEST_DIR/new/"
+    local output
+    output=$(printf 'n\ny\n' | "$SCRIPT" --fix) || return 1
+    assert_output_has "$output" 'Fixed 1 of 2 broken reference(s).' 'Each candidate must consume one answer' || return 1
+    assert_contains "$MOCK_CLAUDE_DIR/history.jsonl" "$TEST_DIR/old/a-project" || return 1
+    assert_contains "$MOCK_CLAUDE_DIR/history.jsonl" "$TEST_DIR/new/b-project"
+}
+
 # ============================================================================
 # MAIN
 # ============================================================================
@@ -2840,6 +2858,8 @@ main() {
         test_windows_native_drive_and_ascii_encoding
         test_posix_rejects_windows_absolute_paths
         test_win_custom_config_dir
+        test_move_reads_piped_confirmation
+        test_fix_auto_reads_piped_answers
     )
 
     # Run specific test or all tests

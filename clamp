@@ -1731,6 +1731,15 @@ show_preview() {
 }
 
 # Confirm with user
+# Read a single key on a terminal and a full answer line from a pipe.
+read_confirmation() {
+    if [[ -t 0 ]]; then
+        IFS= read -r -n 1 -p "$1" || true
+    else
+        IFS= read -r || true
+    fi
+}
+
 confirm() {
     if [[ "$FORCE" == true || "$DRY_RUN" == true ]]; then
         return 0
@@ -1764,7 +1773,7 @@ confirm() {
             ;;
     esac
 
-    read -p "$prompt" -n 1 -r
+    read_confirmation "$prompt"
     echo ""
     if [[ ! $REPLY =~ ^[Yy]$ ]]; then
         log_info "$action_name cancelled"
@@ -2424,7 +2433,7 @@ execute_prune() {
 
     # Confirm
     if [[ "$FORCE" != true ]]; then
-        read -p "Remove $orphaned_count orphaned session folder(s)? [y/N] " -n 1 -r
+        read_confirmation "Remove $orphaned_count orphaned session folder(s)? [y/N] "
         echo ""
         if [[ ! $REPLY =~ ^[Yy]$ ]]; then
             log_info "Prune cancelled"
@@ -2547,6 +2556,7 @@ execute_fix() {
 execute_fix_explicit() {
     local old_path="$1"
     local new_path="$2"
+    local confirmed="${3:-false}"
     local old_encoded
     old_encoded=$(encode_path "$old_path")
     local new_encoded
@@ -2621,8 +2631,8 @@ execute_fix_explicit() {
     fi
 
     # Confirm
-    if [[ "$FORCE" != true ]]; then
-        read -p "Apply fix? [y/N] " -n 1 -r
+    if [[ "$FORCE" != true && "$confirmed" != true ]]; then
+        read_confirmation "Apply fix? [y/N] "
         echo ""
         if [[ ! $REPLY =~ ^[Yy]$ ]]; then
             log_info "Fix cancelled"
@@ -2799,7 +2809,7 @@ execute_fix_auto() {
     echo ""
 
     local fixed=0 refused=0
-    while IFS= read -r bp; do
+    while IFS= read -r bp <&3; do
         [[ -z "$bp" ]] && continue
         local bp_name
         bp_name=$(basename "$bp")
@@ -2855,10 +2865,10 @@ execute_fix_auto() {
                 execute_fix_explicit "$bp" "$single_match"
                 ((fixed++)) || true
             else
-                read -p "    Fix $bp → $single_match? [y/N] " -n 1 -r
+                read_confirmation "    Fix $bp → $single_match? [y/N] "
                 echo ""
                 if [[ $REPLY =~ ^[Yy]$ ]]; then
-                    execute_fix_explicit "$bp" "$single_match"
+                    execute_fix_explicit "$bp" "$single_match" true
                     ((fixed++)) || true
                 fi
             fi
@@ -2876,14 +2886,14 @@ execute_fix_auto() {
                     local selected
                     selected=$(echo "$matches" | sed -n "${REPLY}p")
                     if [[ -n "$selected" ]]; then
-                        execute_fix_explicit "$bp" "$selected"
+                        execute_fix_explicit "$bp" "$selected" true
                         ((fixed++)) || true
                     fi
                 fi
             fi
         fi
         echo ""
-    done <<< "$broken_paths"
+    done 3<<< "$broken_paths"
 
     if [[ "$DRY_RUN" == true ]]; then
         echo "Run without --dry-run to apply fixes."

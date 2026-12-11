@@ -89,8 +89,9 @@ the fix in progress.
   rewrite would move that entry without its folder; otherwise the folder is
   skipped with a warning. Stale outside cwd values of paths that no longer
   exist do not compete.
-- Paths that share an encoding (`my_app` -> `my-app`) plan nothing; never
-  merge a folder into itself.
+- Paths that share an encoding (`my_app` -> `my-app`) plan nothing and never
+  merge a folder into itself (though a symlink or non-directory at the old root
+  history path is still refused before writes).
 - `apply_history_plan`: when a source is another pair's destination, phase A
   moves such sources to `.clamp-stage-$$-<i>` inside `$PROJECTS_DIR`, phase B
   renames or merges every folder into its destination.

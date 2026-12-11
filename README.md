@@ -251,8 +251,9 @@ When an old folder name equals another folder's new name (moving `proj` to
 moved to temporary `.clamp-stage-*` names inside `~/.claude/projects/` and
 then to their final names. This also covers names that differ only in case
 on a case-insensitive filesystem (macOS by default): moving `proj` to
-`proj-V2` while `proj/v2/sub` has history makes `proj-V2/sub` and `proj/v2/sub`
-one folder, and clamp stages it instead of merging the two histories.
+`proj-V2` while both `proj/sub` and `proj/v2/sub` have histories makes
+`proj-V2/sub` and `proj/v2/sub` one folder, and clamp stages `proj/v2/sub`
+instead of merging the two histories.
 
 Paths are matched in `history.jsonl` and session files the way Claude Code
 writes them, as JSON strings, so backslashes and quotes in folder names are
@@ -284,22 +285,23 @@ name prefix (like `my-project-api`) are left alone.
 Limitations of the lossy folder names:
 
 - A folder name can belong to two projects at once: `my-project-api` and
-  `my-project/api` both encode to `...-my-project-api`. When the folder also
-  records an outside project that is live (it exists on disk or is listed in
-  `history.jsonl`):
-  - if `history.jsonl` lists only the outside project, clamp skips the folder
-    with a warning and the index has no nested entry to rewrite; move it by
-    hand if it belongs to the moved project;
+  `my-project/api` both encode to `...-my-project-api`. When a session `cwd`
+  or `history.jsonl` in that folder also records an outside project that is
+  live (it exists on disk or is listed in `history.jsonl`):
+  - if `history.jsonl` does not list the nested path (`my-project/api`), clamp
+    skips the folder with a warning and has no nested index entry to rewrite;
+    move it by hand if it belongs to the moved project;
   - if `history.jsonl` also lists the nested path (`my-project/api`), clamp
     refuses the whole move or fix before any change, because rewriting that
     entry while the folder stays behind would break it. Separate the sessions
     by hand first.
 - The same applies to the destination. With `--fix --from proj --to proj-sub`
-  the old `proj/sub` folder has the new root's name. That the new path exists
-  on disk is expected and does not block the fix. But if a session `cwd` or an
-  index entry in that folder already names `proj-sub` (Claude Code was opened
-  there before the fix), the folder holds sessions of both projects and clamp
-  refuses the fix before any change.
+  the old `proj/sub` folder has the new root's name (or matches it on a
+  case-insensitive filesystem). That the new path exists on disk is expected
+  and does not block the fix. But if a session `cwd` or an index entry in
+  that folder already names `proj-sub` (or a case variant of it on a
+  case-insensitive filesystem), the folder holds sessions of both projects and
+  clamp refuses the fix before any change.
 - clamp does not rewrite the `cwd` inside session files. A nested folder with
   a current `history.jsonl` entry is found again on every later move, even
   though its `cwd` still names an older path; such a stale `cwd` of a path

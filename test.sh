@@ -2200,6 +2200,103 @@ test_fix_refuses_regular_file_history() {
         "$SCRIPT" --fix --from "$TEST_DIR/work/proj" --to "$TEST_DIR/work/dest" -f
 }
 
+run_case_aliased_dest_root_fixture() {
+    local shared_folder_spelling="$1"
+    local w="$TEST_DIR/work"
+    mkdir -p "$w/proj/sub"
+    add_session "$(encode_path "$w/proj")" "$w/proj" root.jsonl
+    if [[ "$shared_folder_spelling" == "lower" ]]; then
+        add_session "$(encode_path "$w/proj/sub")" "$w/proj/sub" sub.jsonl
+        add_session "$(encode_path "$w/proj-Sub")" "$w/proj-Sub" newroot.jsonl
+    else
+        add_session "$(encode_path "$w/proj-Sub")" "$w/proj-Sub" newroot.jsonl
+        add_session "$(encode_path "$w/proj/sub")" "$w/proj/sub" sub.jsonl
+    fi
+    index_project "$w/proj"
+    index_project "$w/proj/sub"
+    mv "$w/proj" "$w/proj-sub"
+    index_project "$w/proj-Sub"
+
+    assert_refused_before_writes "fix must refuse case-aliased destination root ($shared_folder_spelling)" \
+        "$SCRIPT" --fix --from "$w/proj" --to "$w/proj-sub" -f
+}
+
+test_fix_refuses_case_aliased_destination_root() {
+    if ! fs_is_case_insensitive; then
+        log_skip "Filesystem is case-sensitive, skipping"
+        return 0
+    fi
+    run_case_aliased_dest_root_fixture lower || return 1
+    setup_test_env
+    run_case_aliased_dest_root_fixture upper
+}
+
+test_move_parents_with_dotdot_after_missing_ancestor() {
+    local w="$TEST_DIR/work"
+    mkdir -p "$w/old/child" "$w/real-dest"
+    ln -s "$w/real-dest" "$w/dest-link"
+    add_session "$(encode_path "$w/old")" "$w/old" root.jsonl
+    add_session "$(encode_path "$w/old/child")" "$w/old/child" child.jsonl
+    index_project "$w/old"
+    index_project "$w/old/child"
+
+    "$SCRIPT" --parents -f "$w/old" "$w/missing/../new-parent/proj"
+
+    local expected_dest="$w/new-parent/proj"
+    assert_dir_exists "$expected_dest/child" "Project should be placed at normalized destination" || return 1
+    assert_not_exists "$w/missing" "Unneeded missing ancestor must not be created" || return 1
+    assert_exists "$MOCK_CLAUDE_DIR/projects/$(encode_path "$expected_dest")/root.jsonl" \
+        "Root session should be in normalized encoded history folder" || return 1
+    assert_exists "$MOCK_CLAUDE_DIR/projects/$(encode_path "$expected_dest/child")/child.jsonl" \
+        "Nested session should be in normalized encoded history folder" || return 1
+    assert_not_contains "$MOCK_CLAUDE_DIR/history.jsonl" "missing" || return 1
+    assert_contains "$MOCK_CLAUDE_DIR/history.jsonl" "\"project\":\"$expected_dest\"" \
+        "Index should record canonical destination path" || return 1
+    assert_contains "$MOCK_CLAUDE_DIR/history.jsonl" "\"project\":\"$expected_dest/child\"" \
+        "Index should record canonical nested path" || return 1
+    assert_valid_jsonl "$MOCK_CLAUDE_DIR/history.jsonl" || return 1
+
+    # Also verify symlink resolution past missing/../dest-link (same as dest-link/proj2)
+    "$SCRIPT" --parents -f "$expected_dest" "$w/missing2/../dest-link/proj2"
+    local expected_link_dest
+    expected_link_dest="$(cd "$w/dest-link" && pwd)/proj2"
+    assert_dir_exists "$w/real-dest/proj2/child" "Project should follow symlinked parent after .." || return 1
+    assert_not_exists "$w/missing2" "Unneeded missing ancestor before symlink must not be created" || return 1
+    assert_exists "$MOCK_CLAUDE_DIR/projects/$(encode_path "$expected_link_dest")/root.jsonl" \
+        "Root session should resolve through symlinked parent" || return 1
+    assert_exists "$MOCK_CLAUDE_DIR/projects/$(encode_path "$expected_link_dest/child")/child.jsonl" \
+        "Nested session should resolve through symlinked parent" || return 1
+    assert_valid_jsonl "$MOCK_CLAUDE_DIR/history.jsonl" || return 1
+
+    # Also verify missing/../ after an existing symlinked parent
+    "$SCRIPT" --parents -f "$expected_link_dest" "$w/dest-link/missing3/../nested/proj3"
+    local expected_sub_dest
+    expected_sub_dest="$(cd "$w/dest-link" && pwd)/nested/proj3"
+    assert_dir_exists "$w/real-dest/nested/proj3/child" "Project should resolve symlink/missing/../nested" || return 1
+    assert_not_exists "$w/real-dest/missing3" "Unneeded missing dir under symlink must not be created" || return 1
+    assert_exists "$MOCK_CLAUDE_DIR/projects/$(encode_path "$expected_sub_dest")/root.jsonl" \
+        "Root session should follow symlink/missing/.." || return 1
+    assert_exists "$MOCK_CLAUDE_DIR/projects/$(encode_path "$expected_sub_dest/child")/child.jsonl" \
+        "Nested session should follow symlink/missing/.." || return 1
+    assert_valid_jsonl "$MOCK_CLAUDE_DIR/history.jsonl"
+}
+
+test_move_same_encoding_refuses_file_at_root() {
+    mkdir -p "$TEST_DIR/work/my_app"
+    echo "not a folder" > "$MOCK_CLAUDE_DIR/projects/$(encode_path "$TEST_DIR/work/my_app")"
+    index_project "$TEST_DIR/work/my_app"
+    assert_refused_before_writes "same-encoding move must refuse a regular file at old history path" \
+        "$SCRIPT" "$TEST_DIR/work/my_app" "$TEST_DIR/work/my-app" -f
+}
+
+test_fix_same_encoding_refuses_file_at_root() {
+    mkdir -p "$TEST_DIR/work/my-app"
+    echo "not a folder" > "$MOCK_CLAUDE_DIR/projects/$(encode_path "$TEST_DIR/work/my_app")"
+    index_project "$TEST_DIR/work/my_app"
+    assert_refused_before_writes "same-encoding fix must refuse a regular file at old history path" \
+        "$SCRIPT" --fix --from "$TEST_DIR/work/my_app" --to "$TEST_DIR/work/my-app" -f
+}
+
 # ============================================================================
 # MAIN
 # ============================================================================
@@ -2309,6 +2406,10 @@ main() {
         test_fix_auto_dry_run_shows_nested_plan
         test_move_refuses_regular_file_history
         test_fix_refuses_regular_file_history
+        test_fix_refuses_case_aliased_destination_root
+        test_move_parents_with_dotdot_after_missing_ancestor
+        test_move_same_encoding_refuses_file_at_root
+        test_fix_same_encoding_refuses_file_at_root
     )
 
     # Run specific test or all tests

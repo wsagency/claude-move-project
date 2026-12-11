@@ -195,18 +195,36 @@ get_absolute_path() {
         dir=$(dirname "$path")
         echo "$(cd "$dir" && pwd)/$(basename "$path")"
     else
-        # Path doesn't exist yet, resolve via parent
-        local parent
+        # Path doesn't exist yet, resolve via parent and normalize . / ..
+        local parent base resolved_parent candidate
         parent=$(dirname "$path")
-        local base
         base=$(basename "$path")
+        if [[ "$parent" == "$path" ]]; then
+            echo "$path"
+            return
+        fi
         if [[ -d "$parent" ]]; then
-            echo "$(cd "$parent" && pwd)/$base"
+            resolved_parent=$(cd "$parent" && pwd)
         else
-            # Try to resolve parent recursively
-            local resolved_parent
             resolved_parent=$(get_absolute_path "$parent")
-            echo "$resolved_parent/$base"
+        fi
+        if [[ "$base" == "." ]]; then
+            candidate="$resolved_parent"
+        elif [[ "$base" == ".." ]]; then
+            if [[ "$resolved_parent" == "/" ]]; then
+                candidate="/"
+            else
+                candidate=$(dirname "$resolved_parent")
+            fi
+        elif [[ "$resolved_parent" == "/" ]]; then
+            candidate="/$base"
+        else
+            candidate="$resolved_parent/$base"
+        fi
+        if [[ -d "$candidate" ]]; then
+            (cd "$candidate" && pwd)
+        else
+            echo "$candidate"
         fi
     fi
 }
@@ -359,6 +377,40 @@ folder_cwds() {
 #  - A live competitor outside both paths and only cwd evidence for the
 #    nested path: skipped with a warning (the index has nothing to move).
 # Returns 0 for a nested folder, 1 otherwise.
+# Succeed if two folder names inside $PROJECTS_DIR are the same folder:
+# equal names, or existing names that resolve to one directory (a
+# case-insensitive filesystem makes -w-proj-V2-sub and -w-proj-v2-sub one)
+same_history_folder() {
+    local a="$PROJECTS_DIR/$1"
+    local b="$PROJECTS_DIR/$2"
+    [[ "$1" == "$2" ]] && return 0
+    [[ -e "$a" && -e "$b" && "$a" -ef "$b" ]]
+}
+
+# Succeed if path $1 equals root $2 or lies beneath it, either lexically or by
+# filesystem directory identity (handles case-insensitive aliases on APFS).
+path_is_or_under() {
+    local p="$1" root="$2"
+    [[ -n "$root" ]] || return 1
+    if [[ "$p" == "$root" || "$p" == "$root"/* ]]; then
+        return 0
+    fi
+    if [[ -e "$root" ]]; then
+        local cur="$p" parent
+        while true; do
+            if [[ -e "$cur" && "$cur" -ef "$root" ]]; then
+                return 0
+            fi
+            parent=$(dirname "$cur")
+            if [[ "$parent" == "$cur" ]]; then
+                break
+            fi
+            cur="$parent"
+        done
+    fi
+    return 1
+}
+
 is_child_history_folder() {
     local name="$1"
     local old_path="$2"
@@ -368,18 +420,19 @@ is_child_history_folder() {
     projects=$(_extract_history_projects)
 
     while IFS= read -r path; do
-        if [[ -z "$path" || "$(encode_path "$path")" != "$name" ]]; then
+        if [[ -z "$path" ]] || ! same_history_folder "$(encode_path "$path")" "$name"; then
             continue
         fi
-        if [[ "$path" == "$old_path"/* ]]; then
+        if path_is_or_under "$path" "$old_path"; then
+            if [[ "$path" == "$old_path" ]] || [[ -e "$path" && -e "$old_path" && "$path" -ef "$old_path" ]]; then
+                continue
+            fi
             owned=true
             if _list_has "$projects" "$path"; then
                 owned_indexed=true
             fi
-        elif [[ "$path" == "$old_path" ]]; then
-            continue
         elif [[ -d "$path" ]] || _list_has "$projects" "$path"; then
-            if [[ -n "$new_path" && ( "$path" == "$new_path" || "$path" == "$new_path"/* ) ]]; then
+            if path_is_or_under "$path" "$new_path"; then
                 if [[ -z "$new_competitor" ]]; then
                     new_competitor="$path"
                 fi
@@ -413,19 +466,23 @@ is_child_history_folder() {
 # PLAN_SRC, PLAN_DST and PLAN_KIND. The new root name is not skipped: with
 # /w/proj -> /w/proj-sub it can be the old /w/proj/sub folder, which must
 # move on to /w/proj-sub/sub. Paths that share an encoding (my_app ->
-# my-app) rename nothing, so the plan is empty.
+# my-app) rename nothing, so the plan is empty (though a malformed node at
+# the root history path is still flagged for refusal).
 build_history_plan() {
     local old_path="$1"
     local new_path="$2"
     local old_encoded="$3"
     local new_encoded="$4"
-    local folder name
+    local folder name suffix
     PLAN_SRC=()
     PLAN_DST=()
     PLAN_KIND=()
     PLAN_CUR=()
     PLAN_AMBIGUOUS=()
     if [[ "$old_encoded" == "$new_encoded" ]]; then
+        if [[ ( -e "$PROJECTS_DIR/$old_encoded" || -L "$PROJECTS_DIR/$old_encoded" ) && ( -L "$PROJECTS_DIR/$old_encoded" || ! -d "$PROJECTS_DIR/$old_encoded" ) ]]; then
+            PLAN_AMBIGUOUS+=("History folder is a symlink or not a directory, refusing to migrate it: $PROJECTS_DIR/$old_encoded")
+        fi
         return 0
     fi
     # Any node enters the plan (a regular file too) so that
@@ -441,21 +498,16 @@ build_history_plan() {
         fi
         name=$(basename "$folder")
         if is_child_history_folder "$name" "$old_path" "$new_path"; then
+            if [[ "$name" == "$old_encoded"* ]]; then
+                suffix="${name#"$old_encoded"}"
+            else
+                suffix="${name:${#old_encoded}}"
+            fi
             PLAN_SRC+=("$name")
-            PLAN_DST+=("$new_encoded${name#"$old_encoded"}")
+            PLAN_DST+=("$new_encoded$suffix")
             PLAN_KIND+=("nested")
         fi
     done
-}
-
-# Succeed if two folder names inside $PROJECTS_DIR are the same folder:
-# equal names, or existing names that resolve to one directory (a
-# case-insensitive filesystem makes -w-proj-V2-sub and -w-proj-v2-sub one)
-same_history_folder() {
-    local a="$PROJECTS_DIR/$1"
-    local b="$PROJECTS_DIR/$2"
-    [[ "$1" == "$2" ]] && return 0
-    [[ -e "$a" && -e "$b" && "$a" -ef "$b" ]]
 }
 
 # Succeed if the folder name is the source of a planned migration
@@ -1122,20 +1174,13 @@ validate_move() {
     # Resolve destination path. Missing parents (--parents) are created in
     # execute_move, after the history plan is validated and confirmed, so a
     # refused migration leaves nothing behind.
-    local dest_parent
-    dest_parent=$(dirname "$DESTINATION")
-    if [[ ! -d "$dest_parent" ]]; then
-        if [[ "$PARENTS" == true ]]; then
-            NEED_CREATE_PARENTS=true
-            if [[ "$DRY_RUN" == true ]]; then
-                log_info "Would create parent directories: $dest_parent"
-            fi
-        else
-            log_error "Destination parent directory does not exist: $dest_parent"
-            echo "Create it first with: mkdir -p \"$dest_parent\""
-            echo "Or use -p/--parents to create automatically"
-            exit 1
-        fi
+    local raw_parent dest_parent
+    raw_parent=$(dirname "$DESTINATION")
+    if [[ ! -d "$raw_parent" && "$PARENTS" != true ]]; then
+        log_error "Destination parent directory does not exist: $raw_parent"
+        echo "Create it first with: mkdir -p \"$raw_parent\""
+        echo "Or use -p/--parents to create automatically"
+        exit 1
     fi
     DEST_ABS=$(get_absolute_path "$DESTINATION")
     log_verbose "Resolved destination path: $DEST_ABS"
@@ -1145,6 +1190,14 @@ validate_move() {
         log_error "Failed to resolve destination to absolute path: $DESTINATION"
         log_error "Resolved to: $DEST_ABS"
         exit 1
+    fi
+
+    dest_parent=$(dirname "$DEST_ABS")
+    if [[ ! -d "$dest_parent" ]]; then
+        NEED_CREATE_PARENTS=true
+        if [[ "$DRY_RUN" == true ]]; then
+            log_info "Would create parent directories: $dest_parent"
+        fi
     fi
 
     # Check destination doesn't exist

@@ -152,6 +152,9 @@ Examples:
   clamp --here ~/old-location/my-project
   clamp ./project ~/deep/nested/path -p
 
+  # Move a project using native Windows Claude Code history (Git Bash)
+  clamp --encoding windows /c/Users/alex/app /d/work/app
+
   # Remove project and all session data
   clamp --remove ./my-project
 
@@ -172,7 +175,7 @@ Examples:
 
 What gets migrated:
   - Project folder (moved/copied/deleted based on operation)
-  - ~/.claude/projects/[encoded-path]/ (session JSONL files)
+  - ~/.claude/projects/[encoded-path]/ (session JSONL files, with anchored path rewriting)
   - ~/.claude/history.jsonl (path references updated)
   - .claude/ settings and CLAUDE.md files (within project)
   Uses \$CLAUDE_CONFIG_DIR instead of ~/.claude when it is set.

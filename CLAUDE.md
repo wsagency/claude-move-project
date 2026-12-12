@@ -29,8 +29,10 @@ Test locally by running with `--dry-run` flag:
 - Rolls back via an EXIT trap if any step fails: replays the mv journal in reverse and restores `history.jsonl` when a backup exists; failed undo steps are reported, not hidden
 - Handles macOS vs Linux `sed -i` differences
 - Path resolution works for both existing and non-existing destination paths
-- Must be compatible with bash 3.2 (macOS default), so no associative arrays
+- Must be compatible with bash 3.2 (macOS default), so no associative arrays or `${var^^}`
 - Encoded path format is lossy (can't decode back), use history.jsonl as source of truth
+- `--encoding windows` normalizes MSYS `/d/...`, forward/backslash Windows paths, and UNC paths via `windows_path`, `to_history_form`/`from_history_form`, `path_dirname`, and `filesystem_pwd` while keeping `encode_path`'s ASCII non-alphanumeric replacement rule intact and preserving `CLAUDE_CONFIG_DIR`
+- Interactive confirmations use `read_confirmation` (stdin works for both tty and piped runs); auto-detect `--fix` iterates `$broken_paths` on FD 3 (`3<<<`) so confirmations never consume loop lines
 - `_list_has` uses `grep -qFx --` (note `--` to handle values starting with `-`)
 
 ## Migration Sequence
@@ -44,16 +46,22 @@ The script performs operations in this order (critical for rollback):
    folders (sub-projects, worktrees). If a destination folder already
    exists, merge into it (`merge_history_folder`, recursive for subfolders
    such as `memory/`; colliding files stay in the source with a warning)
-4. Update path references in `history.jsonl` (`update_history_paths`:
-   exact path plus `OLD/` prefix)
-5. Commit (`commit_history_plan`): remove directories emptied by merges and
-   give staged folders that still hold colliding files their name back
+4. Rewrite matching bounded path references inside session transcript `.jsonl`
+   files (`rewrite_paths_in_session_jsonls`: backs up modified files under
+   `TRANSCRIPT_BACKUP_DIR` first, skips non-matching files, and uses
+   boundary-anchored two-pass `sed` for root/nested paths and `/projects/<encoded>/`
+   references)
+5. Update path references in `history.jsonl` (`update_history_paths`:
+   exact path plus `OLD/` or `OLD\\` prefix)
+6. Commit (`commit_history_plan`): discard `TRANSCRIPT_BACKUP_DIR`, remove
+   directories emptied by merges and give staged folders that still hold
+   colliding files their name back
 
 Rollback (EXIT trap) restores `history.jsonl` from the backup, if one was
-made, and replays the journal in reverse. `--fix --from/--to` runs steps 1,
-3, 4 and 5 with the same journal and never touches the project folder.
-Automatic `--fix` commits each fix before the next, so rollback covers only
-the fix in progress.
+made, restores modified session transcripts (`restore_transcript_backups`), and
+replays the journal in reverse. `--fix --from/--to` runs steps 1, 3, 4, 5 and
+6 with the same journal and never touches the project folder. Automatic `--fix`
+commits each fix before the next, so rollback covers only the fix in progress.
 
 ## History Folder Plan
 
@@ -79,9 +87,10 @@ the fix in progress.
   refused (`PLAN_AMBIGUOUS`).
 - A folder is nested only if a session `cwd` or a `history.jsonl` project
   lies strictly under the source path AND encodes to the folder's exact name.
-  Always try `history.jsonl` too: clamp never rewrites `cwd`, so after one
-  move it still holds the original path. A cwd-only nested folder is
-  therefore not found by a second move (documented limitation).
+  Always try `history.jsonl` too: older sessions without an updated `cwd` can
+  still match via `history.jsonl`, while `rewrite_paths_in_session_jsonls`
+  keeps `cwd` current across moves and fixes. A folder with no `history.jsonl`
+  entry and no `cwd` cannot be matched automatically.
 - If an evidence path outside both the old and the new path encodes to the
   same folder name and is a live project (on disk or in `history.jsonl`),
   the folder is shared. If `history.jsonl` also lists the nested path under

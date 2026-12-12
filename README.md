@@ -3,7 +3,7 @@
 **CL**aude **A**I **M**ove **P**roject
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Platform: macOS | Linux](https://img.shields.io/badge/Platform-macOS%20%7C%20Linux-blue.svg)](https://github.com/wsagency/claude-move-project#supported-platforms)
+[![Platform: macOS | Linux | Windows](https://img.shields.io/badge/Platform-macOS%20%7C%20Linux%20%7C%20Windows-blue.svg)](https://github.com/wsagency/claude-move-project#supported-platforms)
 [![CI](https://github.com/wsagency/claude-move-project/actions/workflows/ci.yml/badge.svg)](https://github.com/wsagency/claude-move-project/actions/workflows/ci.yml)
 
 A bash utility that moves Claude Code projects while preserving all session history and settings.
@@ -201,6 +201,7 @@ clamp ./my-app ~/projects
 | `--json` | Output in JSON format (for --list) |
 | `--from <path>` | Original path (for --fix) |
 | `--to <path>` | New path (for --fix) |
+| `--encoding <mode>` | History path encoding: `posix` (default) or `windows` (for Git Bash / native Windows Claude Code history) |
 | `--no-backup` | Skip backup of history.jsonl |
 | `-v, --verbose` | Show detailed output |
 | `-h, --help` | Show help message |
@@ -230,8 +231,12 @@ CLAUDE_CONFIG_DIR=~/custom-claude-config clamp ./my-project ~/new-location
 3. Rename history folder in `~/.claude/projects/`, including folders of
    nested projects (sub-projects and `.claude-worktrees` sessions). If a
    destination folder already exists, its contents are merged instead
-4. Update path references in `history.jsonl`, including nested paths
-5. Remove folders emptied by a merge
+4. Rewrite matching path references (bounded by separators/quotes so
+   look-alike prefixes such as `app-other` are untouched, and files without
+   matches keep their timestamps) inside session transcript `.jsonl` files,
+   including `/projects/<encoded-folder>/` references
+5. Update path references in `history.jsonl`, including nested paths
+6. Remove folders emptied by a merge
 
 Every history folder migration is planned before anything changes. The plan
 is refused before any write (nothing is moved, no backup is made) when:
@@ -259,7 +264,8 @@ Paths are matched in `history.jsonl` and session files the way Claude Code
 writes them, as JSON strings, so backslashes and quotes in folder names are
 handled.
 
-If any step fails, clamp undoes every recorded move in reverse order: merged
+If any step fails, clamp undoes every recorded move in reverse order: modified
+session transcript files are restored from temporary backups first, merged
 files go back to their original folders, renamed and staged folders get their
 old names back, and the project folder returns to its source. Folders emptied
 by a merge are only removed after `history.jsonl` is updated, so a rollback
@@ -302,14 +308,11 @@ Limitations of the lossy folder names:
   that folder already names `proj-sub` (or a case variant of it on a
   case-insensitive filesystem), the folder holds sessions of both projects and
   clamp refuses the fix before any change.
-- clamp does not rewrite the `cwd` inside session files. A nested folder with
-  a current `history.jsonl` entry is found again on every later move, even
-  though its `cwd` still names an older path; such a stale `cwd` of a path
-  that no longer exists never counts as a competing owner. A nested folder
-  known only from its `cwd` (no index entry at any point) is migrated by the
-  first move, but a second move cannot recognize it until Claude Code has been
-  run in that subdirectory again (which records the new `cwd`); move or fix it
-  by hand until then.
+- clamp rewrites `cwd` and bounded project path references inside session
+  `.jsonl` files during move, `--fix`, and `--unpack`. A nested folder with a
+  current `history.jsonl` entry or updated `cwd` is found again on every later
+  move; older pre-existing sessions that had no `cwd` or nested index entry
+  before moving still cannot be inferred from the lossy folder name alone.
 
 ### Existing Destination Folders
 
@@ -386,9 +389,11 @@ The test suite covers:
 - `--fix` (explicit paths, auto-detect, nothing broken, rollback)
 - Nested project histories (sub-projects, worktrees, repeated moves, look-alike siblings)
 - Merging into an existing destination history folder, including `memory/`
+- Anchored session transcript `.jsonl` path rewriting and rollback
+- Windows encoding (`--encoding windows`), drive/UNC/MSYS normalization, and interactive pipe-safe prompts
 - `--prune` (orphaned folders, nothing to prune, dry-run)
 
-Continuous integration runs the suite on Ubuntu and macOS, plus `shellcheck`, on every push and pull request (`.github/workflows/ci.yml`). The macOS job matters because it runs bash 3.2, the oldest version clamp supports.
+Continuous integration runs the suite on Ubuntu, macOS, and Windows (Git Bash), plus `shellcheck`, on every push and pull request (`.github/workflows/ci.yml`). The macOS job matters because it runs bash 3.2, the oldest version clamp supports.
 
 ## Releasing
 
@@ -474,10 +479,14 @@ This script requires a bash environment. Windows users can run it using:
 3. Navigate to your project: `cd /mnt/c/Users/YourName/projects/myproject`
 4. Run: `./clamp ./my-project /mnt/c/new-location`
 
-**Option 2: Git Bash**
+**Option 2: Git Bash (MSYS2)**
 1. Install [Git for Windows](https://git-scm.com/download/win) (includes Git Bash)
 2. Open Git Bash
-3. Navigate to your project and run the script
+3. Run with `--encoding windows` when migrating projects against native Windows Claude Code history (`C:\Users\...\.claude`):
+
+```bash
+clamp --encoding windows /c/Users/YourName/projects/my-app /d/work/my-app
+```
 
 ## Disclaimer
 

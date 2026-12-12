@@ -231,10 +231,12 @@ CLAUDE_CONFIG_DIR=~/custom-claude-config clamp ./my-project ~/new-location
 3. Rename history folder in `~/.claude/projects/`, including folders of
    nested projects (sub-projects and `.claude-worktrees` sessions). If a
    destination folder already exists, its contents are merged instead
-4. Rewrite matching path references (bounded by separators/quotes so
-   look-alike prefixes such as `app-other` are untouched, and files without
+4. Rewrite matching path references (bounded by ASCII separators/quotes so
+   look-alike prefixes such as `app-other` and embedded paths such as
+   `/mnt/café/old/x` or `file:///old/x` are untouched, and files without
    matches keep their timestamps) inside session transcript `.jsonl` files,
-   including `/projects/<encoded-folder>/` references
+   including `/projects/<encoded-folder>/` references (other inline forms such
+   as `<path>:line` or MSYS `/c/...` in Windows transcripts are left as-is)
 5. Update path references in `history.jsonl`, including nested paths
 6. Remove folders emptied by a merge
 

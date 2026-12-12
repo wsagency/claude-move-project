@@ -414,11 +414,11 @@ update_history_paths() {
 add_transcript_edit() {
     local id="$1" old="$2" new="$3" prefix="${4:-}"
     local marker="$5" left pattern replacement right suffix token
-    [[ "$old" != "$new" ]] || return 0
+    [[ -n "$old" && "$old" != "$new" ]] || return 0
     if [[ -n "$prefix" ]]; then
         left=$(escape_sed_pattern "$prefix")
     else
-        left='[^A-Za-z0-9_./-]'
+        left='["'\''` =:,;(<>{&[]'
     fi
     pattern=$(escape_sed_pattern "$old")
     replacement=$(escape_sed_replacement "$new")

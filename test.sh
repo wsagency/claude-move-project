@@ -2839,9 +2839,10 @@ test_fix_auto_reads_piped_answers() {
 # Produce a transcript with lookalikes, escaped quotes, and a memory path.
 transcript_fixture() {
     local path="$1" prior="$2" encoded="$3" prior_encoded="$4"
-    printf '{"cwd":"%s","file_path":"%s/file","hyphen":"%s-other","long":"%slication","prefix":"/other%s","memory":"/config/projects/%s/memory","encodedText":"%s","memorySibling":"/config/projects/%s-other/memory","quoted":"say \\"%s\\""}\n' \
+    printf '{"cwd":"%s","file_path":"%s/file","hyphen":"%s-other","long":"%slication","prefix":"/other%s","nonAsciiPrefix":"/mnt/café%s/x","tildePrefix":"/backup~%s/x","parenPrefix":"/Volumes/Backup (1)%s/x","memory":"/config/projects/%s/memory","encodedText":"%s","memorySibling":"/config/projects/%s-other/memory","quoted":"say \\"%s\\""}\n' \
         "$(json_esc "$path")" "$(json_esc "$path")" "$(json_esc "$prior")" "$(json_esc "$prior")" \
-        "$(json_esc "$prior")" "$encoded" "$prior_encoded" "$prior_encoded" "$(json_esc "$path")"
+        "$(json_esc "$prior")" "$(json_esc "$prior")" "$(json_esc "$prior")" "$(json_esc "$prior")" \
+        "$encoded" "$prior_encoded" "$prior_encoded" "$(json_esc "$path")"
 }
 
 run_anchored_transcript_test() {

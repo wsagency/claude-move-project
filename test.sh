@@ -32,6 +32,10 @@ MOCK_CLAUDE_DIR=""
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT="$SCRIPT_DIR/clamp"
 ORIGINAL_HOME="$HOME"
+MSYS_HOST=false
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) MSYS_HOST=true ;;
+esac
 
 # Keep clamp's globals and EXIT trap out of the test runner.
 clamp_helper() (
@@ -74,10 +78,16 @@ log_skip() {
 # Setup test environment
 setup_test_env() {
     PATH_ENCODING=posix
-    TEST_DIR=$(mktemp -d)
+    if [[ "$MSYS_HOST" == true ]]; then
+        # The Git Bash /tmp alias is unsuitable for Windows path fixtures.
+        TEST_DIR=$(TMPDIR="$ORIGINAL_HOME" mktemp -d -t clamp-test.XXXXXX) || return 1
+        TEST_DIR=$(cd "$TEST_DIR" && pwd) || return 1
+    else
+        TEST_DIR=$(mktemp -d) || return 1
+    fi
     MOCK_CLAUDE_DIR="$TEST_DIR/.claude"
-    mkdir -p "$MOCK_CLAUDE_DIR/projects"
-    touch "$MOCK_CLAUDE_DIR/history.jsonl"
+    mkdir -p "$MOCK_CLAUDE_DIR/projects" || return 1
+    touch "$MOCK_CLAUDE_DIR/history.jsonl" || return 1
 
     # Export for the script to use; never let a real CLAUDE_CONFIG_DIR leak into tests
     export HOME="$TEST_DIR"
@@ -227,23 +237,38 @@ assert_fails() {
     fi
 }
 
-# Run a single test with setup/teardown
+# MSYS can emulate ln -s with a copy when native symlinks are unavailable.
+make_test_symlink() {
+    if ln -s "$1" "$2" && [[ -L "$2" ]]; then
+        return 0
+    fi
+    if [[ "$MSYS_HOST" == true ]]; then
+        log_skip "Native symlinks are unavailable on this Windows host"
+        return 77
+    fi
+    echo "  Could not create a symlink at $2"
+    return 1
+}
+
+# Run a single test with setup/teardown.
 run_test() {
-    local test_name="$1"
+    local test_name="$1" skipped_before="$TESTS_SKIPPED" result=0
     log_test "Running: $test_name"
 
-    setup_test_env
-
-    local result=0
-    if $test_name; then
-        log_pass "$test_name"
+    if setup_test_env; then
+        "$test_name" || result=$?
     else
-        log_fail "$test_name"
         result=1
     fi
 
+    case "$result" in
+        0) [[ "$TESTS_SKIPPED" -ne "$skipped_before" ]] || log_pass "$test_name" ;;
+        77) result=0 ;;
+        *) log_fail "$test_name" ;;
+    esac
+
     cleanup_test_env
-    return $result
+    return "$result"
 }
 
 # ============================================================================
@@ -266,8 +291,10 @@ test_basic_move() {
     assert_exists "$dest_abs/.claude/settings.json" "Settings should be moved" || return 1
 
     # Verify history folder renamed
-    local old_encoded="$(encode_path "$source_abs")"
-    local new_encoded="$(encode_path "$dest_abs")"
+    local old_encoded
+    old_encoded="$(encode_path "$source_abs")"
+    local new_encoded
+    new_encoded="$(encode_path "$dest_abs")"
     assert_not_exists "$MOCK_CLAUDE_DIR/projects/$old_encoded" "Old history folder should be gone" || return 1
     assert_dir_exists "$MOCK_CLAUDE_DIR/projects/$new_encoded" "New history folder should exist" || return 1
 
@@ -387,7 +414,7 @@ test_symlink_source() {
     create_mock_project "$TEST_DIR/real-project"
 
     # Create symlink to it
-    ln -s "$TEST_DIR/real-project" "$TEST_DIR/link-project"
+    make_test_symlink "$TEST_DIR/real-project" "$TEST_DIR/link-project" || return $?
 
     # Move the symlink (should warn but proceed)
     local output
@@ -727,8 +754,10 @@ test_fix_explicit() {
     assert_not_contains "$MOCK_CLAUDE_DIR/history.jsonl" "$old_abs" "History should not contain old path" || return 1
 
     # Verify session folder was renamed
-    local old_encoded="$(encode_path "$old_abs")"
-    local new_encoded="$(encode_path "$new_abs")"
+    local old_encoded
+    old_encoded="$(encode_path "$old_abs")"
+    local new_encoded
+    new_encoded="$(encode_path "$new_abs")"
     assert_not_exists "$MOCK_CLAUDE_DIR/projects/$old_encoded" "Old session folder should be gone" || return 1
     assert_dir_exists "$MOCK_CLAUDE_DIR/projects/$new_encoded" "New session folder should exist" || return 1
 }
@@ -792,7 +821,8 @@ test_prune_orphaned() {
     # Real project session folder should still exist
     local real_abs
     real_abs=$(cd "$TEST_DIR/real-project" && pwd)
-    local real_encoded="$(encode_path "$real_abs")"
+    local real_encoded
+    real_encoded="$(encode_path "$real_abs")"
     assert_dir_exists "$MOCK_CLAUDE_DIR/projects/$real_encoded" "Real project session should remain" || return 1
 
     # Output should mention pruning
@@ -918,7 +948,8 @@ test_claude_config_dir_move() {
     mkdir -p "$source_abs/.claude"
     echo "# Test" > "$source_abs/README.md"
 
-    local encoded="$(encode_path "$source_abs")"
+    local encoded
+    encoded="$(encode_path "$source_abs")"
     mkdir -p "$custom_config/projects/$encoded"
     echo "{\"type\":\"session\",\"cwd\":\"$source_abs\"}" > "$custom_config/projects/$encoded/session1.jsonl"
     echo "{\"project\":\"$source_abs\",\"session\":\"session1\"}" >> "$custom_config/history.jsonl"
@@ -933,7 +964,8 @@ test_claude_config_dir_move() {
     assert_dir_exists "$dest_abs" "Destination should exist" || return 1
 
     # Verify session folder renamed in custom config dir
-    local new_encoded="$(encode_path "$dest_abs")"
+    local new_encoded
+    new_encoded="$(encode_path "$dest_abs")"
     assert_not_exists "$custom_config/projects/$encoded" "Old session folder should be gone" || return 1
     assert_dir_exists "$custom_config/projects/$new_encoded" "New session folder should exist in custom config" || return 1
 
@@ -986,7 +1018,8 @@ test_claude_config_dir_fix() {
     mkdir -p "$old_abs/.claude"
     echo "# Test" > "$old_abs/README.md"
 
-    local old_encoded="$(encode_path "$old_abs")"
+    local old_encoded
+    old_encoded="$(encode_path "$old_abs")"
     mkdir -p "$custom_config/projects/$old_encoded"
     echo "{\"type\":\"session\",\"cwd\":\"$old_abs\"}" > "$custom_config/projects/$old_encoded/session1.jsonl"
     echo "{\"project\":\"$old_abs\",\"session\":\"s1\"}" >> "$custom_config/history.jsonl"
@@ -999,7 +1032,8 @@ test_claude_config_dir_fix() {
     CLAUDE_CONFIG_DIR="$custom_config" "$SCRIPT" --fix --from "$old_abs" --to "$new_abs" -f
 
     # Verify session folder renamed
-    local new_encoded="$(encode_path "$new_abs")"
+    local new_encoded
+    new_encoded="$(encode_path "$new_abs")"
     assert_not_exists "$custom_config/projects/$old_encoded" "Old session folder should be gone" || return 1
     assert_dir_exists "$custom_config/projects/$new_encoded" "New session folder should exist" || return 1
 
@@ -1020,12 +1054,14 @@ test_move_nested_project_history() {
     local dest_abs="$TEST_DIR/dest-project"
 
     mkdir -p "$source_abs/webapp"
-    local child_encoded="$(encode_path "$source_abs")-webapp"
+    local child_encoded
+    child_encoded="$(encode_path "$source_abs")-webapp"
     create_mock_history_folder "$child_encoded" "$source_abs/webapp"
 
     "$SCRIPT" "$source_abs" "$dest_abs" -f
 
-    local new_child_encoded="$(encode_path "$dest_abs")-webapp"
+    local new_child_encoded
+    new_child_encoded="$(encode_path "$dest_abs")-webapp"
     assert_not_exists "$MOCK_CLAUDE_DIR/projects/$child_encoded" \
         "Old nested history folder should be gone" || return 1
     assert_dir_exists "$MOCK_CLAUDE_DIR/projects/$new_child_encoded" \
@@ -1045,12 +1081,14 @@ test_move_nested_worktree_history() {
 
     # Claude Code encodes /parent/.claude-worktrees/feature-x with the dot
     # collapsed to a dash, producing a double dash after the parent prefix
-    local wt_encoded="$(encode_path "$source_abs")--claude-worktrees-feature-x"
+    local wt_encoded
+    wt_encoded="$(encode_path "$source_abs")--claude-worktrees-feature-x"
     create_mock_history_folder "$wt_encoded" "$source_abs/.claude-worktrees/feature-x"
 
     "$SCRIPT" "$source_abs" "$dest_abs" -f
 
-    local new_wt_encoded="$(encode_path "$dest_abs")--claude-worktrees-feature-x"
+    local new_wt_encoded
+    new_wt_encoded="$(encode_path "$dest_abs")--claude-worktrees-feature-x"
     assert_not_exists "$MOCK_CLAUDE_DIR/projects/$wt_encoded" \
         "Old worktree history folder should be gone" || return 1
     assert_dir_exists "$MOCK_CLAUDE_DIR/projects/$new_wt_encoded" \
@@ -1067,7 +1105,8 @@ test_move_skips_lookalike_sibling() {
     # Sibling project whose encoded name shares the parent's encoded prefix
     # (-...-parent-api starts with -...-parent-) but is not a child
     mkdir -p "$TEST_DIR/parent-api"
-    local sibling_encoded="$(encode_path "$TEST_DIR")-parent-api"
+    local sibling_encoded
+    sibling_encoded="$(encode_path "$TEST_DIR")-parent-api"
     create_mock_history_folder "$sibling_encoded" "$TEST_DIR/parent-api"
 
     "$SCRIPT" "$source_abs" "$dest_abs" -f
@@ -1084,7 +1123,8 @@ test_move_nested_dry_run() {
     local dest_abs="$TEST_DIR/dest-project"
 
     mkdir -p "$source_abs/webapp"
-    local child_encoded="$(encode_path "$source_abs")-webapp"
+    local child_encoded
+    child_encoded="$(encode_path "$source_abs")-webapp"
     create_mock_history_folder "$child_encoded" "$source_abs/webapp"
 
     local output
@@ -1106,8 +1146,10 @@ test_fix_nested_project_history() {
     local new_abs="$TEST_DIR/new-location"
     mkdir -p "$new_abs/webapp"
 
-    local old_encoded="$(encode_path "$old_abs")"
-    local old_child_encoded="$(encode_path "$old_abs")-webapp"
+    local old_encoded
+    old_encoded="$(encode_path "$old_abs")"
+    local old_child_encoded
+    old_child_encoded="$(encode_path "$old_abs")-webapp"
     create_mock_history_folder "$old_encoded" "$old_abs"
     create_mock_history_folder "$old_child_encoded" "$old_abs/webapp"
 
@@ -1134,7 +1176,8 @@ test_move_nested_multi_cwd_history() {
     local dest_abs="$TEST_DIR/dest-project"
 
     mkdir -p "$source_abs/webapp"
-    local child_encoded="$(encode_path "$source_abs")-webapp"
+    local child_encoded
+    child_encoded="$(encode_path "$source_abs")-webapp"
     mkdir -p "$MOCK_CLAUDE_DIR/projects/$child_encoded"
     {
         echo "{\"type\":\"session\",\"cwd\":\"$TEST_DIR\",\"data\":\"resumed elsewhere\"}"
@@ -1144,7 +1187,8 @@ test_move_nested_multi_cwd_history() {
 
     "$SCRIPT" "$source_abs" "$dest_abs" -f
 
-    local new_child_encoded="$(encode_path "$dest_abs")-webapp"
+    local new_child_encoded
+    new_child_encoded="$(encode_path "$dest_abs")-webapp"
     assert_not_exists "$MOCK_CLAUDE_DIR/projects/$child_encoded" \
         "Old nested history folder should be gone" || return 1
     assert_dir_exists "$MOCK_CLAUDE_DIR/projects/$new_child_encoded" \
@@ -1158,8 +1202,10 @@ test_move_merges_existing_history_folder() {
     create_mock_project "$TEST_DIR/parent"
     local source_abs="$TEST_DIR/parent"
     local dest_abs="$TEST_DIR/dest-project"
-    local old_encoded="$(encode_path "$source_abs")"
-    local new_encoded="$(encode_path "$dest_abs")"
+    local old_encoded
+    old_encoded="$(encode_path "$source_abs")"
+    local new_encoded
+    new_encoded="$(encode_path "$dest_abs")"
 
     mkdir -p "$MOCK_CLAUDE_DIR/projects/$new_encoded"
     echo '{"type":"session","data":"new"}' > "$MOCK_CLAUDE_DIR/projects/$new_encoded/session2.jsonl"
@@ -1183,8 +1229,10 @@ test_fix_merges_existing_history_folder() {
     local new_abs="$TEST_DIR/new-location"
     mkdir -p "$new_abs/webapp"
 
-    local old_encoded="$(encode_path "$old_abs")"
-    local new_encoded="$(encode_path "$new_abs")"
+    local old_encoded
+    old_encoded="$(encode_path "$old_abs")"
+    local new_encoded
+    new_encoded="$(encode_path "$new_abs")"
     create_mock_history_folder "$old_encoded" "$old_abs"
     create_mock_history_folder "${old_encoded}-webapp" "$old_abs/webapp"
 
@@ -1259,13 +1307,20 @@ assert_no_staging_left() {
     fi
 }
 
-# Assert that every line of a file is valid JSON (skipped without python3)
+test_python() {
+    if [[ "$MSYS_HOST" == true ]]; then
+        command -v python
+    else
+        command -v python3
+    fi
+}
+
+# Assert that every line of a file is valid JSON (skipped without Python).
 assert_valid_jsonl() {
     local file="$1"
-    if ! command -v python3 >/dev/null 2>&1; then
-        return 0
-    fi
-    if ! python3 -c 'import json,sys
+    local python
+    python=$(test_python) || return 0
+    if ! PYTHONUTF8=1 "$python" -c 'import json,sys
 for line in sys.stdin:
     json.loads(line)' < "$file"; then
         echo "  Assertion failed: $file is not valid JSONL"
@@ -1741,7 +1796,12 @@ test_fix_rollback_preserves_dir_mode() {
     mkdir -p "$new_abs"
     create_mock_history_folder "$old_enc" "$old_abs"
     mkdir -p "$MOCK_CLAUDE_DIR/projects/$old_enc/memory/empty" "$MOCK_CLAUDE_DIR/projects/$new_enc/memory/empty"
-    chmod 700 "$MOCK_CLAUDE_DIR/projects/$old_enc/memory/empty"
+    local private_dir="$MOCK_CLAUDE_DIR/projects/$old_enc/memory/empty"
+    if [[ "$MSYS_HOST" != true ]]; then
+        chmod 700 "$private_dir" || return 1
+    fi
+    local expected_mode
+    expected_mode=$(path_mode "$private_dir")
     echo '{"type":"session","data":"new"}' > "$MOCK_CLAUDE_DIR/projects/$new_enc/session2.jsonl"
 
     local before failbin
@@ -1753,10 +1813,7 @@ test_fix_rollback_preserves_dir_mode() {
         return 1
     fi
 
-    if [[ "$(path_mode "$MOCK_CLAUDE_DIR/projects/$old_enc/memory/empty")" != "drwx------" ]]; then
-        echo "  Assertion failed: memory/empty should keep mode 0700, got $(path_mode "$MOCK_CLAUDE_DIR/projects/$old_enc/memory/empty")"
-        return 1
-    fi
+    assert_eq "$(path_mode "$private_dir")" "$expected_mode" "memory/empty should keep its original mode" || return 1
     assert_same_snapshot "$before" "$(snapshot_tree "$MOCK_CLAUDE_DIR/projects")" \
         "Rollback should restore paths, bytes and modes" || return 1
 }
@@ -1808,6 +1865,9 @@ WRAPPER
 
 # Destination with characters that are special in a sed replacement
 AMP_DEST_NAME='destination & work|v2'
+if [[ "$MSYS_HOST" == true ]]; then
+    AMP_DEST_NAME='destination & work [v2]'
+fi
 
 assert_ampersand_history() {
     local old="$1"
@@ -1897,7 +1957,7 @@ setup_symlinked_destination() {
     local old_abs="$1"
     local new_abs="$2"
     mkdir -p "$TEST_DIR/external"
-    ln -s "$TEST_DIR/external" "$MOCK_CLAUDE_DIR/projects/$(encode_path "$new_abs")"
+    make_test_symlink "$TEST_DIR/external" "$MOCK_CLAUDE_DIR/projects/$(encode_path "$new_abs")"
 }
 
 assert_symlink_rejected() {
@@ -1916,7 +1976,7 @@ test_fix_rejects_symlinked_destination() {
     local new_abs="$TEST_DIR/new-location"
     mkdir -p "$new_abs"
     create_mock_history_folder "$(encode_path "$old_abs")" "$old_abs"
-    setup_symlinked_destination "$old_abs" "$new_abs"
+    setup_symlinked_destination "$old_abs" "$new_abs" || return $?
 
     if "$SCRIPT" --fix --from "$old_abs" --to "$new_abs" -f; then
         echo "  Assertion failed: fix should refuse a symlinked history folder"
@@ -1927,7 +1987,7 @@ test_fix_rejects_symlinked_destination() {
 
 test_move_rejects_symlinked_destination() {
     create_mock_project "$TEST_DIR/proj"
-    setup_symlinked_destination "$TEST_DIR/proj" "$TEST_DIR/dest"
+    setup_symlinked_destination "$TEST_DIR/proj" "$TEST_DIR/dest" || return $?
 
     if "$SCRIPT" "$TEST_DIR/proj" "$TEST_DIR/dest" -f; then
         echo "  Assertion failed: move should refuse a symlinked history folder"
@@ -1994,13 +2054,12 @@ setup_backslash_source() {
     index_project "$src/$BS_SUB"
 }
 
-# Assert that a file holds one valid JSON document (skipped without python3)
+# Assert that a file holds one valid JSON document (skipped without Python).
 assert_valid_json() {
     local file="$1"
-    if ! command -v python3 >/dev/null 2>&1; then
-        return 0
-    fi
-    if ! python3 -c 'import json,sys; json.load(sys.stdin)' < "$file"; then
+    local python
+    python=$(test_python) || return 0
+    if ! PYTHONUTF8=1 "$python" -c 'import json,sys; json.load(sys.stdin)' < "$file"; then
         echo "  Assertion failed: $file is not valid JSON"
         sed 's/^/    /' "$file"
         return 1
@@ -2044,6 +2103,10 @@ assert_output_has() {
 }
 
 test_move_backslash_paths() {
+    if [[ "$MSYS_HOST" == true ]]; then
+        log_skip "Windows filenames cannot contain literal backslashes or pipes"
+        return 0
+    fi
     setup_backslash_source
     local output
     output=$("$SCRIPT" "$TEST_DIR/$BS_SRC_NAME" "$TEST_DIR/$BS_DEST_NAME" --dry-run 2>&1)
@@ -2060,6 +2123,10 @@ test_move_backslash_paths() {
 }
 
 test_fix_backslash_paths() {
+    if [[ "$MSYS_HOST" == true ]]; then
+        log_skip "Windows filenames cannot contain literal backslashes or pipes"
+        return 0
+    fi
     setup_backslash_source
     mv "$TEST_DIR/$BS_SRC_NAME" "$TEST_DIR/$BS_DEST_NAME"
     local output
@@ -2070,6 +2137,10 @@ test_fix_backslash_paths() {
 }
 
 test_pack_unpack_backslash_paths() {
+    if [[ "$MSYS_HOST" == true ]]; then
+        log_skip "Windows filenames cannot contain literal backslashes or pipes"
+        return 0
+    fi
     local src="$TEST_DIR/$BS_SRC_NAME"
     local new="$TEST_DIR/$BS_DEST_NAME"
     mkdir -p "$src"
@@ -2080,7 +2151,8 @@ test_pack_unpack_backslash_paths() {
     : > "$MOCK_CLAUDE_DIR/history.jsonl"
     "$SCRIPT" --unpack "$TEST_DIR/bs.claudepack" "$new" -f
 
-    local expected="{\"project\":\"$(json_esc "$new")\",\"session\":\"s\"}"
+    local expected
+    expected="{\"project\":\"$(json_esc "$new")\",\"session\":\"s\"}"
     if [[ "$(cat "$MOCK_CLAUDE_DIR/history.jsonl")" != "$expected" ]]; then
         echo "  Assertion failed: unpack should append the JSON-escaped new path"
         diff <(printf '%s\n' "$expected") "$MOCK_CLAUDE_DIR/history.jsonl" | sed 's/^/    /'
@@ -2204,7 +2276,7 @@ test_fix_refuses_indexed_child_in_shared_folder() {
 test_parents_not_created_when_plan_refused() {
     create_mock_project "$TEST_DIR/proj"
     local dest="$TEST_DIR/new-parent/deep/dest"
-    setup_symlinked_destination "$TEST_DIR/proj" "$dest"
+    setup_symlinked_destination "$TEST_DIR/proj" "$dest" || return $?
 
     if "$SCRIPT" -p "$TEST_DIR/proj" "$dest" -f; then
         echo "  Assertion failed: move should refuse a symlinked history folder"
@@ -2280,14 +2352,14 @@ test_fix_refuses_case_aliased_destination_root() {
         return 0
     fi
     run_case_aliased_dest_root_fixture lower || return 1
-    setup_test_env
+    cleanup_test_env
+    setup_test_env || return 1
     run_case_aliased_dest_root_fixture upper
 }
 
 test_move_parents_with_dotdot_after_missing_ancestor() {
     local w="$TEST_DIR/work"
     mkdir -p "$w/old/child" "$w/real-dest"
-    ln -s "$w/real-dest" "$w/dest-link"
     add_session "$(encode_path "$w/old")" "$w/old" root.jsonl
     add_session "$(encode_path "$w/old/child")" "$w/old/child" child.jsonl
     index_project "$w/old"
@@ -2310,6 +2382,7 @@ test_move_parents_with_dotdot_after_missing_ancestor() {
     assert_valid_jsonl "$MOCK_CLAUDE_DIR/history.jsonl" || return 1
 
     # Also verify symlink resolution past missing/../dest-link (same as dest-link/proj2)
+    make_test_symlink "$w/real-dest" "$w/dest-link" || return $?
     "$SCRIPT" --parents -f "$expected_dest" "$w/missing2/../dest-link/proj2"
     local expected_link_dest
     expected_link_dest="$(cd "$w/dest-link" && pwd)/proj2"
@@ -2493,6 +2566,10 @@ test_win_list_with_real_projects() {
     proj_a_win=$(get_absolute_path "$TEST_DIR/proj-a") || return 1
     proj_b_win=$(get_absolute_path "$TEST_DIR/proj-b") || return 1
 
+    if [[ "$MSYS_HOST" == true && ! "$proj_a_win" =~ ^[ABCDEFGHIJKLMNOPQRSTUVWXYZ]:/ ]]; then
+        echo "  Expected a native drive path, got $proj_a_win"
+        return 1
+    fi
     local output
     output=$("$SCRIPT" --encoding windows --list 2>&1) || return 1
 
